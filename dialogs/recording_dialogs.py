@@ -257,6 +257,7 @@ class StudioRecordingDialog(wx.Dialog):
         self.use_network_monitor = use_network_monitor
         self.voice_actor_monitor = None
         self.network_server = None
+        self.braille = None
 
         self.init_ui()
         
@@ -278,8 +279,17 @@ class StudioRecordingDialog(wx.Dialog):
             self.braille = None
 
     def Destroy(self):
+        """Also closes the voice actor's monitor and its connection."""
         self._destroyed = True
-        super().Destroy()
+        if self.voice_actor_monitor:
+            self.voice_actor_monitor.Destroy()
+            self.voice_actor_monitor = None
+        if self.network_server:
+            self.network_server.stop_server()
+            self.network_server = None
+        if self.braille:
+            self.braille.clear()
+        return super().Destroy()
 
     def create_voice_actor_monitor(self):
         """Create a simplified monitor window for voice actor in studio"""
@@ -374,18 +384,25 @@ class StudioRecordingDialog(wx.Dialog):
             
             if server_ip:
                 # Show connection info to director
+                details = f"Address: {server_ip}\nPairing code: {self.network_server.pairing_code}"
+                self.connection_details.SetValue(details)
                 info_msg = (
-                    f"Network monitor server started!\n\n"
-                    f"Voice actor connection options:\n\n"
-                    f"1. Python client: Send voice_actor_client.py\n"
-                    f"   Run: python voice_actor_client.py\n\n"
-                    f"2. Web browser: Open voice_actor_web.html\n"
-                    f"   Or visit: http://{server_ip}:8766\n\n"
-                    f"3. Any device: Connect to {server_ip}:8765"
+                    f"The voice actor can connect now.\n\n{details}\n\n"
+                    "Give them both. On their computer, they open "
+                    "voice_actor_client.py (from SpeechCraft's GitHub page) with "
+                    "Python, type the address and the code, and press Connect.\n\n"
+                    "Both stay shown in the Studio Recording window. The code is "
+                    "new each time."
                 )
                 wx.MessageBox(info_msg, "Network Monitor Ready", wx.ICON_INFORMATION)
             else:
-                wx.MessageBox("Failed to start network server.", "Error", wx.ICON_ERROR)
+                self.network_server = None
+                self.connection_details.SetValue("Not available: the connection couldn't be started.")
+                wx.MessageBox(
+                    "The voice actor's connection couldn't be started. Another "
+                    "program, or a second SpeechCraft, may be using it.",
+                    "Error", wx.ICON_ERROR,
+                )
                 
         except ImportError:
             wx.MessageBox("Network monitor module not available.", "Error", wx.ICON_ERROR)
@@ -421,6 +438,18 @@ class StudioRecordingDialog(wx.Dialog):
         title_font.SetWeight(wx.FONTWEIGHT_BOLD)
         title.SetFont(title_font)
         vbox.Add(title, 0, wx.ALL | wx.ALIGN_CENTER, 10)
+
+        # How the voice actor connects, kept here so it can be read again
+        if self.use_network_monitor:
+            connect_box = wx.BoxSizer(wx.HORIZONTAL)
+            connect_label = wx.StaticText(self, label="Voice actor connection:")
+            name_widget(connect_label, "Voice actor connection label")
+            connect_box.Add(connect_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 5)
+            self.connection_details = wx.TextCtrl(
+                self, style=wx.TE_MULTILINE | wx.TE_READONLY, size=(-1, 50))
+            self.connection_details.SetName("Voice actor connection: address and pairing code, read-only")
+            connect_box.Add(self.connection_details, 1, wx.ALL, 5)
+            vbox.Add(connect_box, 0, wx.EXPAND | wx.ALL, 5)
 
         # Audio controls for director
         audio_box = wx.StaticBox(self, label="Audio Controls")
@@ -555,8 +584,11 @@ class StudioRecordingDialog(wx.Dialog):
                     
                 # Update network clients
                 if self.network_server:
+                    first = self.script_lines[0]
                     self.network_server.broadcast_update({
                         'status': 'Recording in progress...',
+                        'current_line': {'line_number': first.line_number, 'description': first.description,
+                                         'time_in_ms': first.time_in_ms, 'time_out_ms': first.time_out_ms},
                         'progress': {'current_line': 1, 'total_lines': len(self.script_lines), 'progress_percent': 0}
                     })
             else:
@@ -724,21 +756,10 @@ class StudioRecordingDialog(wx.Dialog):
                 
             self.network_server.broadcast_update(network_data)
         
-    def update_current_line(self):
-        """Update the current line display"""
-        if self.studio_recorder:
-            current_line = self.studio_recorder.get_current_line()
-        else:
-            current_line = self.script_lines[0] if self.script_lines else None
-            
-        if current_line:
-            line_text = f"Line {current_line.line_number}:\n"
-            line_text += f"Time: {current_line.time_in_ms//1000}s - {current_line.time_out_ms//1000}s\n\n"
-            line_text += current_line.description
-            self.current_line_text.SetValue(line_text)
-        else:
-            self.current_line_text.SetValue("All lines completed!")
-            
     def get_final_audio(self):
         """Get the final recorded audio"""
         return getattr(self, 'final_audio', None)
+
+    def get_session_report(self):
+        """Get the session report"""
+        return getattr(self, 'session_report', "No session data available.")

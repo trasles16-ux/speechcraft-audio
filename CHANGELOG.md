@@ -2,6 +2,17 @@
 
 All notable changes to SpeechCraft Audio are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/) as far as a single-developer desktop app can.
 
+## [Unreleased]
+
+### Security
+- **The voice actor monitor needs a pairing code.** The director's computer used to send the script and the live transcription to any computer on the same network that connected. Choosing "Network monitor" now shows a six-digit code, new each time, next to the address; both stay readable in the Studio Recording window. Nothing is sent until the voice actor's program has proved it knows the code. The code itself never crosses the network, and five wrong codes from one computer mean a minute's wait. The updates aren't encrypted, so use a network you trust for a confidential script. **Voice actors need the new `voice_actor_client.py`.**
+- The studio recorder no longer opens a second, unprotected connection of its own on the same port. It did so in every session, even without a monitor.
+
+### Fixed
+- **The voice actor monitor never received an update.** The studio window crashed on a text box that doesn't exist before it sent anything on; the live transcription and second monitor had the same problem. The first line is now sent as soon as recording starts, and the monitor shows the line to read next rather than the one just finished.
+- **Finishing a studio session crashed**, because the session report was defined where nothing could reach it.
+- Closing the Studio Recording window now closes the voice actor's connection and second-monitor window. Both used to stay open until SpeechCraft was closed.
+
 ## [1.3.9] — 2026-09-29
 
 ### Fixed
