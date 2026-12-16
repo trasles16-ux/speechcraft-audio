@@ -28,6 +28,24 @@ from pydub import AudioSegment
 from faster_whisper import WhisperModel
 
 
+RECORD_RATE = 48000  # what's saved: the usual rate for video and broadcast
+SPEECH_RATE = 16000  # what Whisper listens to
+
+
+def for_speech(samples, rate):
+    """A 16 kHz copy for the speech recognition. What's above 16 kHz sound
+    can carry is filtered out first, or it would come back as noise."""
+    if rate == SPEECH_RATE or not len(samples):
+        return samples
+    if rate > SPEECH_RATE:
+        n = np.arange(-48, 49)
+        cut = 0.9 * SPEECH_RATE / rate
+        low_pass = np.sinc(cut * n) * np.hamming(len(n))
+        samples = np.convolve(samples, low_pass / low_pass.sum(), mode="full")[48:48 + len(samples)]
+    wanted = np.arange(int(len(samples) * SPEECH_RATE / rate)) * (rate / SPEECH_RATE)
+    return np.interp(wanted, np.arange(len(samples)), samples).astype(np.float32)
+
+
 class StudioRecorder:
     """Real-time recording with live transcription and line placement.
     
@@ -56,7 +74,7 @@ class StudioRecorder:
         self.current_line_index = 0
         
         # Audio settings
-        self.sample_rate = 16000  # Whisper expects 16kHz
+        self.sample_rate = RECORD_RATE  # or the microphone's own, see _open_stream
         self.channels = 1
         
         # Recorded lines
@@ -114,21 +132,14 @@ class StudioRecorder:
         self.completed_segments = []
         self._new_take([])
         
-        self._stream = sd.InputStream(
-            samplerate=self.sample_rate,
-            channels=self.channels,
-            dtype=np.float32,
-            device=input_device_id,
-            blocksize=int(self.sample_rate * 0.1),
-            callback=self._audio_callback
-        )
-        self.recording = True
         try:
-            self._stream.start()
-        except Exception:
-            self.recording = False
-            self._close_stream()
-            raise
+            self._open_stream(input_device_id, RECORD_RATE)
+        except Exception as e:
+            own_rate = int(sd.query_devices(input_device_id, 'input')['default_samplerate'])
+            if own_rate == RECORD_RATE:
+                raise
+            print(f"The microphone doesn't do {RECORD_RATE} Hz ({e}); trying {own_rate} Hz")
+            self._open_stream(input_device_id, own_rate)
         
         # Start transcription thread
         self.transcription_thread = threading.Thread(
@@ -147,6 +158,24 @@ class StudioRecorder:
             self.transcription_thread.join(timeout=2.0)
         self._save_unfinished_take()
         return self.get_final_audio()
+    
+    def _open_stream(self, input_device_id, rate):
+        self.sample_rate = rate
+        self._stream = sd.InputStream(
+            samplerate=rate,
+            channels=self.channels,
+            dtype=np.float32,
+            device=input_device_id,
+            blocksize=int(rate * 0.1),
+            callback=self._audio_callback
+        )
+        self.recording = True
+        try:
+            self._stream.start()
+        except Exception:
+            self.recording = False
+            self._close_stream()
+            raise
     
     def _close_stream(self):
         stream, self._stream = self._stream, None
@@ -337,7 +366,7 @@ class StudioRecorder:
     def _transcribe(self, samples):
         """(what was said, where a spoken redo word ends or None)."""
         segments, _ = self.whisper_model.transcribe(
-            samples,
+            for_speech(samples, self.sample_rate),
             beam_size=5,
             language="en",
             word_timestamps=True,
@@ -415,6 +444,7 @@ class StudioRecorder:
         
         report = f"Studio Recording Session Report\n"
         report += f"Model: Faster Whisper ({self._whisper_model_size})\n"
+        report += f"Recorded at: {self.sample_rate / 1000:g} kHz\n"
         report += f"Total Lines: {total_lines}\n"
         report += f"Completed Lines: {completed}\n"
         if unchecked:

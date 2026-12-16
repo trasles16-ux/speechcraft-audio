@@ -13,7 +13,7 @@ pytest.importorskip("sounddevice", reason="needs PortAudio")
 pytest.importorskip("faster_whisper", reason="needs faster-whisper")
 import studio_recorder  # noqa: E402
 
-RATE = 16000
+RATE = studio_recorder.RECORD_RATE
 
 
 def voice(seconds, level=0.5):
@@ -181,10 +181,60 @@ def test_a_microphone_that_wont_open_is_an_error(rec, monkeypatch):
         def start(self):
             raise OSError("no microphone")
     monkeypatch.setattr(studio_recorder.sd, "InputStream", Broken)
+    monkeypatch.setattr(studio_recorder.sd, "query_devices", lambda *a: {"default_samplerate": 44100.0})
     rec.recording = False
     with pytest.raises(OSError):
         rec.start_studio_session()
     assert rec.recording is False and rec._stream is None
+
+
+def test_a_microphone_without_48_khz_uses_its_own_rate(rec, monkeypatch):
+    asked = []
+
+    class Only44(Mic):
+        def __init__(self, **options):
+            super().__init__()
+            asked.append(options["samplerate"])
+            if options["samplerate"] != 44100:
+                raise OSError("Invalid sample rate")
+    monkeypatch.setattr(studio_recorder.sd, "InputStream", Only44)
+    monkeypatch.setattr(studio_recorder.sd, "query_devices", lambda *a: {"default_samplerate": 44100.0})
+    rec.recording = False
+    assert rec.start_studio_session()
+    hear(rec, np.full(44100, 0.5, dtype=np.float32))
+    audio = rec.stop_studio_session()
+    assert asked == [48000, 44100] and audio.frame_rate == 44100
+    assert np.count_nonzero(np.array(audio.get_array_of_samples())) == 44100
+    assert "44.1 kHz" in rec.get_session_report()
+
+
+def test_high_sounds_are_kept_in_the_recording_but_not_sent_to_recognition(rec):
+    """The saved audio has the 48 kHz detail, through the editor's mix too."""
+    import audio_tracks
+    t = np.arange(RATE * 2) / RATE
+    low, high = (0.3 * np.sin(2 * np.pi * f * t).astype(np.float32) for f in (1000, 12000))
+
+    def strength(samples, rate, f):
+        samples = samples[rate // 2:rate // 2 + rate]      # one second, so 1 Hz steps
+        return 2 * np.abs(np.fft.rfft(samples))[f] / rate
+
+    for rate in (48000, 44100):
+        s = np.arange(rate * 2) / rate
+        copy = studio_recorder.for_speech(
+            (0.3 * np.sin(2 * np.pi * 1000 * s) + 0.3 * np.sin(2 * np.pi * 12000 * s)).astype(np.float32), rate)
+        assert len(copy) == 32000 and copy.dtype == np.float32
+        assert strength(copy, 16000, 1000) == pytest.approx(0.3, abs=0.02)
+        assert strength(copy, 16000, 4000) < 0.003         # where 12 kHz would fold back to
+
+    hear(rec, low + high)
+    audio = rec.stop_studio_session()
+    tracks = audio_tracks.TrackManager()
+    tracks.add_track("Studio Recording", audio_segment=audio)
+    mixed = tracks.mix_down()
+    start = rec.script_lines[0].time_in_ms * RATE // 1000
+    saved = np.array(mixed.get_array_of_samples(), dtype=np.float64)[start * mixed.channels::mixed.channels] / 32767
+    assert mixed.frame_rate == 48000
+    assert strength(saved, RATE, 12000) == pytest.approx(0.3, abs=0.02)
 
 
 def test_cancelling_the_window_stops_the_recorder(wx_app):
