@@ -23,7 +23,7 @@ All notable changes to SpeechCraft Audio are documented here. The format follows
 - **Studio Recording records at 48 kHz** instead of 16 kHz, which cut off everything above 8 kHz and sounded dull. A microphone that can't do 48 kHz is recorded at its own rate, and the session report gives the rate used. Speech recognition gets a separate 16 kHz copy.
 
 ### Fixed
-- **"Oops" and the other redo words are recognised more often.** The speech recognition tends to leave such words out; it's now given an example.
+- **"Oops" and the other redo words are recognised more often.** The speech recognition tends to leave such words out; it's now given an example. One that gets written onto the end of spelled-out letters ("T-L-A-Oops") counts too.
 - A line with a few failed attempts before it is recognised as finished, instead of waiting for Next Line.
 - **Excel scripts with video timecodes loaded as "0 lines".** Times that end in frames (`00:00:05:25`) are understood, with the frame rate worked out from the script. Headings may be on any of the first 20 rows, and a sheet without headings works too.
 - A workbook with several scripts asks which sheet to use.

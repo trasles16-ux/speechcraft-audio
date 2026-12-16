@@ -272,6 +272,15 @@ def test_the_rest_of_the_redo_word_isnt_heard_as_another_redo(rec):
     assert rec.said == [("REDO", 1)] * 2
 
 
+def test_a_redo_word_stuck_to_spelled_out_letters_counts(rec):
+    hear(rec, voice(2), quiet(0.6))
+    rec._whisper_model.text = "The old man climbs the stairs, one by O-N-E-Oops!"
+    rec._whisper_model.words = [Obj(word=" O-N-E-Oops!", start=1.0, end=2.0)]
+    rec._check_take()
+    assert rec.said == [("REDO", 1)] and rec.completed_segments == []
+    assert not np.concatenate(rec._take).any()
+
+
 def test_the_redo_words_are_hinted_at(rec):
     rec.redo_trigger = "oops, redo"
     assert rec._redo_hint().startswith("Oops! Redo! ")
