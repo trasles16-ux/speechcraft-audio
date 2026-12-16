@@ -5,6 +5,11 @@ on:
     tags: [v*]
   pull_request:
     branches: [main]
+
+# These jobs only read the code, so that's all they may do.
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest

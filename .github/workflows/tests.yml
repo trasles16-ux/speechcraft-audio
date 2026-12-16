@@ -6,6 +6,10 @@ on:
   push:
     branches: [main]
 
+# These jobs only read the code, so that's all they may do.
+permissions:
+  contents: read
+
 jobs:
   smoke:
     name: Smoke tests (no wx)
