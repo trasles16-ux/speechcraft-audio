@@ -258,6 +258,7 @@ class StudioRecordingDialog(wx.Dialog):
         self.voice_actor_monitor = None
         self.network_server = None
         self.braille = None
+        self._lines_loaded = 0  # finished lines already sent to the editor
 
         self.init_ui()
         
@@ -281,6 +282,10 @@ class StudioRecordingDialog(wx.Dialog):
     def Destroy(self):
         """Also closes the voice actor's monitor and its connection."""
         self._destroyed = True
+        if self.studio_recorder and self.recording:
+            # Cancelled while recording: let go of the microphone.
+            self.recording = False
+            self.studio_recorder.stop_studio_session()
         if self.voice_actor_monitor:
             self.voice_actor_monitor.Destroy()
             self.voice_actor_monitor = None
@@ -561,6 +566,7 @@ class StudioRecordingDialog(wx.Dialog):
             
             if self.studio_recorder.start_studio_session(self.input_device_id):
                 self.recording = True
+                self._lines_loaded = 0
                 self.start_btn.Enable(False)
                 self.redo_btn.Enable(True)
                 self.stop_btn.Enable(True)
@@ -660,12 +666,18 @@ class StudioRecordingDialog(wx.Dialog):
             f"Line {progress['current_line']} of {progress['total_lines']} "
             f"({progress['completed_lines']} completed)"
         )
+        all_done = progress['current_line'] > progress['total_lines']
+        if all_done:
+            progress_label = f"All {progress['total_lines']} lines recorded. Press Stop & Finish."
         self.progress_text.SetLabel(progress_label)
         # v1.3.6: re-call SetName so NVDA re-announces on every progress tick
         self.progress_text.SetName(
             f"Recording progress text, line {progress['current_line']} "
             f"of {progress['total_lines']}, {progress['completed_lines']} completed"
         )
+
+        if all_done:
+            self.progress_text.SetName("Recording progress text, all lines recorded, press Stop and Finish")
 
         # Update transcription
         if transcription == "REDO":
@@ -683,7 +695,8 @@ class StudioRecordingDialog(wx.Dialog):
         # editor so the director can hit Play and hear the recording building up
         # in real time — lines 1 through N placed at their correct time
         # positions, with silence where lines N+1 onwards will go.
-        if self.studio_recorder and progress['completed_lines'] > 0:
+        if self.studio_recorder and progress['completed_lines'] > self._lines_loaded:
+            self._lines_loaded = progress['completed_lines']
             progressive = self.studio_recorder.get_progressive_audio()
             if progressive is not None:
                 editor = self.GetParent()
@@ -704,6 +717,8 @@ class StudioRecordingDialog(wx.Dialog):
                 f"Session progress, line {progress['current_line']} "
                 f"of {progress['total_lines']}, {progress['completed_lines']} completed"
             )
+            if all_done:
+                self.actor_progress_text.SetName(f"Session progress, all {progress['total_lines']} lines recorded")
 
             if transcription == "REDO":
                 self.actor_status.SetLabel("Redo in progress...")

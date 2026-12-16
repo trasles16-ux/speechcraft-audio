@@ -1,0 +1,215 @@
+"""Studio Recording keeps what was recorded. The microphone and the speech
+recognition are stand-ins, so every sample can be accounted for."""
+
+from __future__ import annotations
+
+import time
+from types import SimpleNamespace as Obj
+
+import numpy as np
+import pytest
+
+pytest.importorskip("sounddevice", reason="needs PortAudio")
+pytest.importorskip("faster_whisper", reason="needs faster-whisper")
+import studio_recorder  # noqa: E402
+
+RATE = 16000
+
+
+def voice(seconds, level=0.5):
+    return np.full(int(RATE * seconds), level, dtype=np.float32)
+
+
+def quiet(seconds):
+    return np.zeros(int(RATE * seconds), dtype=np.float32)
+
+
+class Whisper:
+    """Says whatever the test put in ``text``."""
+
+    def __init__(self):
+        self.text, self.words, self.during = "", [], None
+
+    def transcribe(self, audio, **options):
+        if isinstance(self.text, Exception):
+            raise self.text
+        if self.during:
+            self.during()
+        return [Obj(text=self.text, words=self.words)] if self.text else [], None
+
+
+class Mic:
+    def __init__(self, **options):
+        self.closed = False
+
+    def start(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def rec():
+    lines = [Obj(line_number=1, description="The old man climbs the stairs, one by one.", time_in_ms=1000, time_out_ms=9000),
+             Obj(line_number=2, description="He opens the door.", time_in_ms=10000, time_out_ms=11000)]
+    r = studio_recorder.StudioRecorder(lines)
+    r._whisper_model = Whisper()
+    r.said = []
+    r.progress_callback = lambda progress, text, line: r.said.append((text, line and line.line_number))
+    r.recording = True
+    return r
+
+
+def hear(r, *sounds):
+    for block in np.array_split(np.concatenate(sounds), 7):
+        r._audio_callback(block.reshape(-1, 1), len(block), None, None)
+
+
+def test_a_long_line_is_saved_whole_across_pauses(rec):
+    hear(rec, voice(3), quiet(0.6))
+    rec._whisper_model.text = "The old man climbs"
+    rec._check_take()
+    assert rec.completed_segments == [] and rec.said == [("The old man climbs", 1)]
+    hear(rec, voice(2, 0.4), quiet(0.6))
+    rec._whisper_model.text = "the old man climbs the stairs one by one"
+    rec._check_take()
+    [line] = rec.completed_segments
+    assert line["checked"] and rec.said[-1][1] == 2          # the next line is asked for
+    saved = np.array(line["audio"].get_array_of_samples()) / 32767
+    assert np.isclose(saved, 0.5, atol=0.01).sum() == 3 * RATE
+    assert np.isclose(saved, 0.4, atol=0.01).sum() == 2 * RATE
+
+
+def test_what_comes_after_a_line_belongs_to_the_next(rec):
+    hear(rec, voice(3), quiet(0.6))
+    rec._whisper_model.text = "The old man climbs the stairs, one by one."
+    rec._whisper_model.during = lambda: hear(rec, voice(1, 0.3))   # already reading on
+    rec._check_take()
+    rec._whisper_model.during = None
+    hear(rec, quiet(0.6))
+    rec._whisper_model.text = "He opens the door"
+    rec._check_take()
+    second = np.array(rec.completed_segments[1]["audio"].get_array_of_samples()) / 32767
+    assert np.isclose(second, 0.3, atol=0.01).sum() == RATE
+    assert rec.recording is False    # that was the last line
+
+
+def test_half_a_line_is_not_taken_for_all_of_it(rec):
+    hear(rec, voice(2), quiet(0.6))
+    rec._whisper_model.text = "The old man climbs the stairs"
+    rec._check_take()
+    hear(rec, quiet(2))
+    rec._check_take()
+    assert rec.completed_segments == []
+
+
+def test_stopping_part_way_keeps_the_recording_and_says_so(rec):
+    hear(rec, voice(2), quiet(0.6))
+    rec._whisper_model.text = "The old man"
+    rec._check_take()
+    hear(rec, voice(1))          # not even looked at yet
+    audio = rec.stop_studio_session()
+    assert np.count_nonzero(np.array(audio.get_array_of_samples())) == 3 * RATE
+    report = rec.get_session_report()
+    assert "Completed Lines: 0" in report and "Kept but not recognised: 1" in report and "please listen" in report
+
+
+def test_stopping_in_silence_adds_nothing(rec):
+    hear(rec, quiet(3))
+    assert rec.stop_studio_session() is None
+
+
+def test_a_line_longer_than_its_gap_is_not_cut(rec):
+    rec.current_line_index = 1       # a one-second gap
+    hear(rec, voice(2.5), quiet(0.6))
+    rec._whisper_model.text = "He opens the door."
+    rec._check_take()
+    audio = rec.get_final_audio()
+    assert np.count_nonzero(np.array(audio.get_array_of_samples())) == 2.5 * RATE
+    assert "too long for its gap" in rec.get_session_report()
+
+
+def test_redo_drops_the_bad_take_and_nothing_after_it(rec):
+    hear(rec, voice(2))
+    rec.trigger_redo()
+    hear(rec, voice(1, 0.3))
+    assert sum(len(b) for b in rec._take) == RATE and rec.said == [("REDO", 1)]
+    # spoken: keep what follows the word
+    hear(rec, voice(1, 0.2), quiet(0.6))
+    rec._whisper_model.text = "The old oops the old man"
+    rec._whisper_model.words = [Obj(word=" oops", end=1.0)]
+    rec._check_take()
+    kept = np.concatenate(rec._take)
+    assert np.isclose(kept, 0.2).sum() == RATE and not np.isclose(kept, 0.3).any()
+
+
+def test_a_redo_during_recognition_wins(rec):
+    hear(rec, voice(3), quiet(0.6))
+    rec._whisper_model.text = "The old man climbs the stairs, one by one."
+    rec._whisper_model.during = rec.trigger_redo
+    rec._check_take()
+    assert rec.completed_segments == [] and rec.current_line_index == 0
+
+
+def test_no_redo_word_or_one_in_the_script_never_restarts_a_line(rec):
+    rec._whisper_model.text = "He opens the door"
+    for word in ("", "stairs"):
+        rec.redo_trigger = word
+        rec._whisper_model.text = "the old man climbs the stairs"
+        assert rec._transcribe(voice(1))[1] is None
+
+
+def test_recognition_failing_is_said_once_and_the_sound_is_kept(rec, monkeypatch):
+    monkeypatch.setattr(studio_recorder.sd, "InputStream", Mic)
+    monkeypatch.setattr(studio_recorder.time, "sleep", lambda s, real=time.sleep: real(0.01))
+    rec.recording = False
+    rec._whisper_model.text = RuntimeError("no model")
+    assert rec.start_studio_session()
+    mic = rec._stream
+    hear(rec, voice(2), quiet(0.6))
+    real_end = time.monotonic() + 5
+    while not rec.said and time.monotonic() < real_end:
+        pass
+    audio = rec.stop_studio_session()
+    assert len(rec.said) == 1 and "still kept" in rec.said[0][0]
+    assert mic.closed and np.count_nonzero(np.array(audio.get_array_of_samples())) == 2 * RATE
+
+
+def test_a_microphone_that_wont_open_is_an_error(rec, monkeypatch):
+    class Broken(Mic):
+        def start(self):
+            raise OSError("no microphone")
+    monkeypatch.setattr(studio_recorder.sd, "InputStream", Broken)
+    rec.recording = False
+    with pytest.raises(OSError):
+        rec.start_studio_session()
+    assert rec.recording is False and rec._stream is None
+
+
+def test_cancelling_the_window_stops_the_recorder(wx_app):
+    pytest.importorskip("wx")
+    from dialogs.recording_dialogs import StudioRecordingDialog
+    dlg = StudioRecordingDialog(None, [])
+    stopped = []
+    dlg.studio_recorder = Obj(stop_studio_session=lambda: stopped.append(True))
+    dlg.recording = True
+    dlg.Destroy()
+    assert stopped == [True]
+
+
+def test_the_window_loads_each_finished_line_once_and_says_when_all_are_done(wx_app):
+    pytest.importorskip("wx")
+    from dialogs.recording_dialogs import StudioRecordingDialog
+    dlg = StudioRecordingDialog(None, [])
+    asked = []
+    dlg.studio_recorder = Obj(get_progressive_audio=lambda: asked.append(True))
+    try:
+        for done, current in ((0, 1), (1, 2), (1, 2), (2, 3)):
+            dlg._update_ui({"progress_percent": 50 * done, "current_line": current, "total_lines": 2,
+                            "completed_lines": done}, "text", None)
+        assert len(asked) == 2
+        assert dlg.progress_text.GetLabel().startswith("All 2 lines recorded")
+        assert "all lines recorded" in dlg.progress_text.GetName()
+    finally:
+        dlg.Destroy()
