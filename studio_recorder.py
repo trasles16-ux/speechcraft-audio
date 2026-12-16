@@ -51,7 +51,7 @@ class StudioRecorder:
     
     Args:
         script_lines: List of ScriptLine objects with .description, .time_in_ms, .time_out_ms, .line_number
-        redo_trigger: Word that triggers a redo (default: "oops")
+        redo_trigger: Words that trigger a redo, with commas between them (default: "oops")
         progress_callback: Function called on transcription progress
         whisper_model: "tiny", "base", "small" (default: "small" — best for SA accents)
         device: "cpu" or "cuda" (auto-detected)
@@ -89,6 +89,7 @@ class StudioRecorder:
         self._checked_to = 0    # samples already transcribed
         self._matched = False   # what's been transcribed matches the script
         self._last_text = ""
+        self._can_go_back = False  # a line was just finished, and may still be redone
         
         # Whisper model — loaded lazily on first use
         self._whisper_model = None
@@ -130,6 +131,7 @@ class StudioRecorder:
             
         self.current_line_index = 0
         self.completed_segments = []
+        self._can_go_back = False
         self._new_take([])
         
         try:
@@ -186,15 +188,54 @@ class StudioRecorder:
                 print(f"Closing the microphone: {e}")
     
     def trigger_redo(self):
-        """Manually trigger a redo of the current line.
+        """Redo the line being read, or the one just finished when the next
+        hasn't been started.
         
         Called when the director presses Signal Redo.
         """
         if self.recording:
-            print(f"Redo triggered for line {self.current_line_index + 1}")
             with self._lock:
+                started = self._started_line(self._last_text) if self._last_text else self._has_speech()
+                self._back_to_the_line(started)
                 self._new_take([])
+            print(f"Redo triggered for line {self.current_line_index + 1}")
             self._report("REDO")
+    
+    def accept_line(self):
+        """Save the current line as it is and go to the next, without waiting
+        for the speech recognition. False when nothing has been said."""
+        with self._lock:
+            line = self.get_current_line()
+            if not self.recording or not line or not (self._last_text or self._has_speech()):
+                return False
+            self._save(np.concatenate(self._take), checked=True)
+            self._new_take([])
+            self._can_go_back = True
+        self._report(f"(Line {line.line_number} saved)")
+        return True
+    
+    def _has_speech(self):
+        """Something was said in the current take. Lock held."""
+        samples = np.concatenate(self._take) if self._take else np.zeros(0, dtype=np.float32)
+        loud, size, top = self._loudness(samples)
+        return bool(loud.sum() * size >= self.sample_rate * 0.3 and top >= 0.01)
+    
+    def _started_line(self, heard):
+        """What was heard is the beginning of the current line, rather than
+        somebody talking about the last one."""
+        line = self.get_current_line()
+        heard = self._plain(heard)
+        if not line or not heard:
+            return False
+        script = self._plain(line.description)
+        return self._calculate_similarity(heard, script[:len(heard) + 5]) > 0.5
+    
+    def _back_to_the_line(self, started):
+        """Before a redo: return to the line just finished, unless the next
+        one has been started. Only once for each finished line. Lock held."""
+        if self._can_go_back and not started and self.completed_segments:
+            self.current_line_index = self.completed_segments.pop()['line_index']
+        self._can_go_back = False
     
     def get_current_line(self):
         """Get the current script line being recorded."""
@@ -270,11 +311,8 @@ class StudioRecorder:
     def _save_unfinished_take(self):
         """On stop: keep what was said for a line that wasn't recognised yet."""
         with self._lock:
-            samples = np.concatenate(self._take) if self._take else np.zeros(0, dtype=np.float32)
-            loud, size, top = self._loudness(samples)
-            spoken = loud.sum() * size >= self.sample_rate * 0.3 and top >= 0.01
-            if self.get_current_line() and (self._last_text or spoken):
-                self._save(samples, checked=self._matched)
+            if self.get_current_line() and (self._last_text or self._has_speech()):
+                self._save(np.concatenate(self._take), checked=self._matched)
             self._new_take([])
     
     # ── Transcription worker ──────────────────────────────────────────────────
@@ -299,8 +337,9 @@ class StudioRecorder:
     def _check_take(self):
         """Look at the current take, and save it if the line is done."""
         with self._lock:
+            # No line when all are done: still listening, for a redo of the last.
             line = self.get_current_line()
-            if not self._take or not line:
+            if not self._take or not (line or self._can_go_back):
                 return
             samples = np.concatenate(self._take)
             take_id, checked_to = self._take_id, self._checked_to
@@ -321,15 +360,16 @@ class StudioRecorder:
         if not paused and new < self.sample_rate * 3:
             return
         
-        text, redo_at = self._transcribe(samples)
+        text, redo_at, before_redo = self._transcribe(samples)
         if redo_at is not None:
             with self._lock:
                 if take_id != self._take_id:
                     return
+                self._back_to_the_line(self._started_line(before_redo))
                 self._new_take([np.concatenate(self._take)[redo_at:]])
             self._report("REDO")
             return
-        if not text:
+        if not text or not line:
             self._drop_quiet_start(take_id, len(samples))
             return
         
@@ -359,12 +399,12 @@ class StudioRecorder:
             rest = np.concatenate(self._take)[end:]
             self._save(samples[:end], checked=True)
             self._new_take([rest])
-            if self.current_line_index >= len(self.script_lines):
-                self.recording = False  # All lines are done
+            self._can_go_back = True
         self._report(text)
     
     def _transcribe(self, samples):
-        """(what was said, where a spoken redo word ends or None)."""
+        """(what was said, where a spoken redo word ends or None, what was
+        said before it)."""
         segments, _ = self.whisper_model.transcribe(
             for_speech(samples, self.sample_rate),
             beam_size=5,
@@ -375,20 +415,23 @@ class StudioRecorder:
         )
         segments = list(segments)
         text = " ".join(seg.text for seg in segments).strip()
-        redo = self._plain(self.redo_trigger)
         line = self.get_current_line()
-        if not redo or (line and f" {redo} " in f" {self._plain(line.description)} "):
-            return text, None   # No redo word, or it's in the line itself
-        if f" {redo} " not in f" {self._plain(text)} ":
-            return text, None
+        script = f" {self._plain(line.description)} " if line else ""
+        heard = f" {self._plain(text)} "
+        said = [word for word in map(self._plain, self.redo_trigger.split(","))
+                if word and f" {word} " in heard and f" {word} " not in script]   # not one in the line itself
+        if not said:
+            return text, None, ""
+        last_words = {word.split()[-1] for word in said}
         ends = [word.end for seg in segments for word in (seg.words or [])
-                if self._plain(word.word) == redo.split()[-1]]
-        return text, min(len(samples), int(ends[-1] * self.sample_rate)) if ends else len(samples)
+                if self._plain(word.word) in last_words]
+        end = min(len(samples), int(ends[-1] * self.sample_rate)) if ends else len(samples)
+        return text, end, heard[:min(heard.index(f" {word} ") for word in said)]
     
     @staticmethod
     def _plain(text):
         """Lower-case words only, so punctuation doesn't count."""
-        return " ".join(re.findall(r"\w+", text.lower().replace("'", "").replace("\u2019", "")))
+        return " ".join(re.findall(r"\w+", text.lower().replace("'", "").replace("\u2019", "").replace("-", "")))
     
     def _compare(self, heard, script):
         """(it's this line and nearly all of it, its last word was said)."""

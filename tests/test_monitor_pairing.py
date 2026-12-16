@@ -185,7 +185,6 @@ def test_the_studio_window_sends_updates_and_closes_the_connection(wx_app, monke
     monkeypatch.setattr(network_monitor, "NetworkMonitorServer", lambda: real(port=0, host="127.0.0.1"))
     said = []
     monkeypatch.setattr(wx, "MessageBox", lambda text, *a, **k: said.append(text))
-    monkeypatch.setitem(sys.modules, "braille_support", None)
     lines = [SimpleNamespace(line_number=n, description=d, time_in_ms=0, time_out_ms=900)
              for n, d in ((1, "One"), (2, "Two"))]
     dlg = rd.StudioRecordingDialog(None, lines, use_network_monitor=True)

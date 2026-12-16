@@ -5,7 +5,7 @@ Pattern: PR #4 of the audio_editor.py decomposition plan. These two
 they have zero coupling to ``SpeechCraftFrame`` -- they only take
 initial data via constructor arguments (``script_lines``,
 ``input_device_id``) and use lazy imports of local helper modules
-(``braille_support``, ``network_monitor``, ``studio_recorder``).
+(``reading_line``, ``network_monitor``, ``studio_recorder``).
 
 Why a separate file from ``effects_dialogs.py``?
 -----------------------------------------------
@@ -24,7 +24,7 @@ which is owned by the dialog itself.
 ``StudioRecordingDialog`` -- the full director console for in-studio
 recording with optional second monitor for the voice actor and
 optional network monitor for remote recording. Uses lazy imports
-of ``braille_support``, ``network_monitor``, and ``studio_recorder``
+of ``reading_line``, ``network_monitor``, and ``studio_recorder``
 so a missing module degrades gracefully.
 
 Both dialogs are pure UI: no callback back to ``SpeechCraftFrame``
@@ -257,7 +257,6 @@ class StudioRecordingDialog(wx.Dialog):
         self.use_network_monitor = use_network_monitor
         self.voice_actor_monitor = None
         self.network_server = None
-        self.braille = None
         self._lines_loaded = 0  # finished lines already sent to the editor
 
         self.init_ui()
@@ -270,14 +269,6 @@ class StudioRecordingDialog(wx.Dialog):
         if self.use_network_monitor:
             self.start_network_server()
             
-        # Initialize braille display
-        try:
-            import braille_support
-            self.braille = braille_support.get_braille_display()
-            if self.braille.is_connected():
-                self.braille.send_status("Studio ready")
-        except ImportError:
-            self.braille = None
 
     def Destroy(self):
         """Also closes the voice actor's monitor and its connection."""
@@ -292,8 +283,6 @@ class StudioRecordingDialog(wx.Dialog):
         if self.network_server:
             self.network_server.stop_server()
             self.network_server = None
-        if self.braille:
-            self.braille.clear()
         return super().Destroy()
 
     def create_voice_actor_monitor(self):
@@ -428,9 +417,13 @@ class StudioRecordingDialog(wx.Dialog):
         if hasattr(self.GetParent(), 'on_stop'):
             self.GetParent().on_stop(None)
             
-    def update_current_line(self):
-        """Update the current line display (not needed for director view)"""
-        pass
+    def show_line(self, line, redo=False):
+        """The line to read now, on the screen and the Braille display."""
+        import reading_line
+        text = reading_line.line_text(line.line_number, line.description, redo) if line else reading_line.ALL_DONE
+        if not redo and self.line_to_read.GetValue() == f"Redo {text}":
+            return  # Still the same attempt: don't send the reader back to the start
+        reading_line.show(self.line_to_read, text, again=redo)
         
     def init_ui(self):
         vbox = wx.BoxSizer(wx.VERTICAL)
@@ -455,6 +448,22 @@ class StudioRecordingDialog(wx.Dialog):
             self.connection_details.SetName("Voice actor connection: address and pairing code, read-only")
             connect_box.Add(self.connection_details, 1, wx.ALL, 5)
             vbox.Add(connect_box, 0, wx.EXPAND | wx.ALL, 5)
+
+        # The line to read. It has the focus while recording, so a Braille
+        # display shows it. Not wrapped: the display pans through it unbroken.
+        line_label = wx.StaticText(self, label="Line to read:")
+        name_widget(line_label, "Line to read label")
+        vbox.Add(line_label, 0, wx.LEFT | wx.TOP, 10)
+        self.line_to_read = wx.TextCtrl(
+            self, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_DONTWRAP, size=(-1, 60))
+        self.line_to_read.SetName("Line to read")
+        line_font = self.line_to_read.GetFont()
+        line_font.SetPointSize(14)
+        self.line_to_read.SetFont(line_font)
+        first = self.script_lines[0] if self.script_lines else None
+        if hasattr(first, "description"):
+            self.show_line(first)
+        vbox.Add(self.line_to_read, 0, wx.EXPAND | wx.ALL, 10)
 
         # Audio controls for director
         audio_box = wx.StaticBox(self, label="Audio Controls")
@@ -488,11 +497,11 @@ class StudioRecordingDialog(wx.Dialog):
 
         # Redo trigger setting
         redo_box = wx.BoxSizer(wx.HORIZONTAL)
-        redo_label = wx.StaticText(self, label="Redo trigger word:")
-        name_widget(redo_label, "Redo trigger word label")
+        redo_label = wx.StaticText(self, label="Redo words, commas between:")
+        name_widget(redo_label, "Redo words label")
         redo_box.Add(redo_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 5)
-        self.redo_word = wx.TextCtrl(self, value="oops", size=(100, -1))
-        self.redo_word.SetName("Redo trigger word, spoken to flag a take for redo")
+        self.redo_word = wx.TextCtrl(self, value="oops, redo", size=(160, -1))
+        self.redo_word.SetName("Redo words, with commas between them. Saying one of them records the line again")
         redo_box.Add(self.redo_word, 0, wx.ALL, 5)
         vbox.Add(redo_box, 0, wx.ALL, 5)
 
@@ -530,11 +539,25 @@ class StudioRecordingDialog(wx.Dialog):
         self.start_btn.Bind(wx.EVT_BUTTON, self.on_start_recording)
         btn_box.Add(self.start_btn, 0, wx.ALL, 5)
 
-        self.redo_btn = wx.Button(self, label="Signal Redo")
-        self.redo_btn.SetName("Signal Redo, mark the current line for re-recording")
+        self.redo_btn = wx.Button(self, label="Signal Redo (Ctrl+R)")
+        self.redo_btn.SetName("Signal Redo (Ctrl+R), record the line again")
         self.redo_btn.Bind(wx.EVT_BUTTON, self.on_redo_line)
         self.redo_btn.Enable(False)
         btn_box.Add(self.redo_btn, 0, wx.ALL, 5)
+
+        self.next_btn = wx.Button(self, label="Next Line (Ctrl+N)")
+        self.next_btn.SetName("Next Line (Ctrl+N), keep this line as it is and go on")
+        self.next_btn.Bind(wx.EVT_BUTTON, self.on_next_line)
+        self.next_btn.Enable(False)
+        btn_box.Add(self.next_btn, 0, wx.ALL, 5)
+
+        # The keys work from the line to read, so the reader can stay there.
+        self.Bind(wx.EVT_MENU, self.on_redo_line, id=self.redo_btn.GetId())
+        self.Bind(wx.EVT_MENU, self.on_next_line, id=self.next_btn.GetId())
+        self.SetAcceleratorTable(wx.AcceleratorTable([
+            (wx.ACCEL_CTRL, ord("R"), self.redo_btn.GetId()),
+            (wx.ACCEL_CTRL, ord("N"), self.next_btn.GetId()),
+        ]))
 
         self.stop_btn = wx.Button(self, label="Stop & Finish")
         self.stop_btn.SetName("Stop & Finish, end the recording session")
@@ -567,21 +590,17 @@ class StudioRecordingDialog(wx.Dialog):
             if self.studio_recorder.start_studio_session(self.input_device_id):
                 self.recording = True
                 self._lines_loaded = 0
+                self.show_line(self.script_lines[0])
+                self.line_to_read.SetFocus()
                 self.start_btn.Enable(False)
                 self.redo_btn.Enable(True)
+                self.next_btn.Enable(True)
                 self.stop_btn.Enable(True)
                 self.redo_word.Enable(False)
                 
                 self.progress_text.SetLabel("Recording in progress...")
                 # v1.3.6: re-call SetName so NVDA re-announces progress state
                 self.progress_text.SetName("Recording progress text, recording in progress")
-
-                # Send recording start to braille
-                try:
-                    import braille_support
-                    braille_support.send_to_braille("Recording started", "high")
-                except ImportError:
-                    pass
 
                 # Update voice actor monitor
                 if self.voice_actor_monitor:
@@ -614,19 +633,13 @@ class StudioRecordingDialog(wx.Dialog):
             self.recording = False
             self.start_btn.Enable(True)
             self.redo_btn.Enable(False)
+            self.next_btn.Enable(False)
             self.stop_btn.Enable(False)
             self.redo_word.Enable(True)
             
             self.progress_text.SetLabel("Recording completed!")
             # v1.3.6: re-call SetName so NVDA re-announces completion state
             self.progress_text.SetName("Recording progress text, recording completed")
-
-            # Send completion to braille
-            try:
-                import braille_support
-                braille_support.send_to_braille("Recording finished", "high")
-            except ImportError:
-                pass
 
             # Update voice actor monitor
             if self.voice_actor_monitor:
@@ -644,9 +657,17 @@ class StudioRecordingDialog(wx.Dialog):
             self.EndModal(wx.ID_OK)
             
     def on_redo_line(self, event):
-        """Manually trigger redo of current line"""
+        """Redo the line being read, or the one just finished"""
         if self.studio_recorder and self.recording:
             self.studio_recorder.trigger_redo()
+            self.line_to_read.SetFocus()
+
+    def on_next_line(self, event):
+        """Keep the line as it is and go on, without waiting to be recognised"""
+        if self.studio_recorder and self.recording:
+            if not self.studio_recorder.accept_line():
+                wx.Bell()  # Nothing has been said yet
+            self.line_to_read.SetFocus()
             
     def on_progress_update(self, progress, transcription, current_line):
         """Update UI with recording progress"""
@@ -688,14 +709,14 @@ class StudioRecordingDialog(wx.Dialog):
             self.transcription_text.SetValue(current_text + "\n" + transcription)
 
         # Update current line
-        self.update_current_line()
+        self.show_line(current_line, redo=transcription == "REDO")
 
         # ── Progressive audio update ────────────────────────────────────────────
         # After each line completes, load the progressive audio into the main
         # editor so the director can hit Play and hear the recording building up
         # in real time — lines 1 through N placed at their correct time
         # positions, with silence where lines N+1 onwards will go.
-        if self.studio_recorder and progress['completed_lines'] > self._lines_loaded:
+        if self.studio_recorder and progress['completed_lines'] != self._lines_loaded:
             self._lines_loaded = progress['completed_lines']
             progressive = self.studio_recorder.get_progressive_audio()
             if progressive is not None:
@@ -723,35 +744,18 @@ class StudioRecordingDialog(wx.Dialog):
             if transcription == "REDO":
                 self.actor_status.SetLabel("Redo in progress...")
                 self.actor_status.SetName("Director status, redo in progress")
-                # Send redo status to braille
-                try:
-                    import braille_support
-                    braille_support.send_to_braille("REDO - Restarting line", "high")
-                except ImportError:
-                    pass
             else:
                 self.actor_status.SetLabel("Recording...")
                 self.actor_status.SetName("Director status, recording")
                 
-            # Update actor current line and send to braille
+            # Update actor current line
             if current_line:
-                line_text = f"Line {current_line.line_number}:\n\n"
-                line_text += current_line.description
-                self.actor_current_line.SetValue(line_text)
+                import reading_line
+                reading_line.show(self.actor_current_line, reading_line.line_text(
+                    current_line.line_number, current_line.description, transcription == "REDO"))
                 
-                # Send current line to braille display
-                try:
-                    import braille_support
-                    braille_support.send_line_to_braille(current_line.line_number, current_line.description)
-                except ImportError:
-                    pass
             else:
                 self.actor_current_line.SetValue("All lines completed!")
-                try:
-                    import braille_support
-                    braille_support.send_to_braille("Session complete!", "high")
-                except ImportError:
-                    pass
                     
         # Update network clients
         if self.network_server:
