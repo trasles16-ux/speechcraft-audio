@@ -12,7 +12,7 @@ Server (NetworkMonitorServer):
 Client (NetworkMonitorClient):
   Standalone wx.Frame that connects to the director's machine.
   Displays current line, progress, and status.
-  Integrates with braille_support for tactile output.
+  Its line has the keyboard focus, so a Braille display shows it (reading_line.py).
 """
 
 import socket
@@ -23,6 +23,7 @@ import wx
 import sys
 
 import monitor_pairing
+import reading_line
 
 MAX_WAITING = 20  # computers that may be pairing at the same time
 
@@ -231,8 +232,8 @@ class NetworkMonitorClient(wx.Frame):
     """Client window that connects to the director's machine.
     
     Provides the voice actor with a live view of the current script line,
-    session progress, and status updates. Integrates with braille_support
-    to display the current line on a braille display when connected.
+    session progress, and status updates. The current line keeps the focus,
+    so a screen reader shows it on a Braille display.
     """
     
     def __init__(self, server_ip, code, port=8765):
@@ -342,6 +343,7 @@ class NetworkMonitorClient(wx.Frame):
                     return
                 self.socket.settimeout(None)  # No timeout on recv after connect
                 self.connected = True
+                wx.CallAfter(self.current_line_text.SetFocus)
 
                 wx.CallAfter(self.connection_status.SetLabel, f"Connected to {self.server_ip}")
                 # v1.3.6: re-call SetName so NVDA re-announces the new state
@@ -431,19 +433,13 @@ class NetworkMonitorClient(wx.Frame):
 
         if 'current_line' in data and data['current_line']:
             line = data['current_line']
-            line_text = f"Line {line.get('line_number', '?')}:\n\n"
-            line_text += line.get('description', 'No description')
-            self.current_line_text.SetValue(line_text)
-            
-            # Send to braille display if available
-            try:
-                import braille_support
-                braille_support.send_line_to_braille(
-                    line.get('line_number', 0),
-                    line.get('description', '')
-                )
-            except (ImportError, AttributeError):
-                pass  # Braille not available — non-critical
+            redo = str(data.get('status', '')).startswith('REDO')
+            number, text = line.get('line_number', '?'), line.get('description', 'No description')
+            shown = self.current_line_text.GetValue()
+            # Every update carries the line: only a new line, or the start of
+            # a redo, sends the reader back to its beginning.
+            if redo or shown != reading_line.line_text(number, text, redo=True):
+                reading_line.show(self.current_line_text, reading_line.line_text(number, text, redo), again=redo)
 
 
 def ask_for_code(parent, problem=""):

@@ -4,6 +4,14 @@ All notable changes to SpeechCraft Audio are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Studio Recording shows the line to read, on the screen and on a Braille display.** The line has the keyboard focus while recording, so NVDA or JAWS shows it and the display's own keys pan through it. It changes by itself when a line is finished, and starts with "Redo" when a line is to be read again.
+- **Redo brings back the line just finished**, if the next one hasn't been started. Before, it only restarted the line on show. "redo" is now a redo word as well as "oops", and you can list your own.
+- **Next Line (Ctrl+N)** keeps a line as it is and goes on, for when speech recognition doesn't recognise it. Signal Redo has a key too: Ctrl+R.
+
+### Removed
+- `braille_support.py`. Its way of sending text to a Braille display failed every time, while reporting that a display was connected.
+
 ### Security
 - **The voice actor monitor needs a pairing code.** The director's computer used to send the script and the live transcription to any computer on the same network that connected. Choosing "Network monitor" now shows a six-digit code, new each time, next to the address; both stay readable in the Studio Recording window. Nothing is sent until the voice actor's program has proved it knows the code. The code itself never crosses the network, and five wrong codes from one computer mean a minute's wait. The updates aren't encrypted, so use a network you trust for a confidential script. **Voice actors need the new `voice_actor_client.py`.**
 - The studio recorder no longer opens a second, unprotected connection of its own on the same port. It did so in every session, even without a monitor.

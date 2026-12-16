@@ -58,7 +58,7 @@ hiddenimports = [
     'word_alignment',
     'audio_recorder',
     'studio_recorder',
-    'braille_support',
+    'reading_line',
     'accessibility_scan',
     'network_monitor',
     'custom_asio',

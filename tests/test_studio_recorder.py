@@ -92,7 +92,7 @@ def test_what_comes_after_a_line_belongs_to_the_next(rec):
     rec._check_take()
     second = np.array(rec.completed_segments[1]["audio"].get_array_of_samples()) / 32767
     assert np.isclose(second, 0.3, atol=0.01).sum() == RATE
-    assert rec.recording is False    # that was the last line
+    assert rec.get_current_line() is None    # that was the last line
 
 
 def test_half_a_line_is_not_taken_for_all_of_it(rec):
@@ -150,6 +150,63 @@ def test_a_redo_during_recognition_wins(rec):
     rec._whisper_model.during = rec.trigger_redo
     rec._check_take()
     assert rec.completed_segments == [] and rec.current_line_index == 0
+
+
+def finish_first_line(rec):
+    hear(rec, voice(3), quiet(0.6))
+    rec._whisper_model.text = "The old man climbs the stairs, one by one."
+    rec._check_take()
+    assert rec.said[-1][1] == 2
+
+
+def test_redo_after_a_line_is_finished_brings_that_line_back(rec):
+    finish_first_line(rec)
+    rec.trigger_redo()
+    assert rec.said[-1] == ("REDO", 1) and rec.completed_segments == []
+    rec.trigger_redo()                      # pressed twice: still that line
+    assert rec.said[-1] == ("REDO", 1)
+    finish_first_line(rec)
+    assert len(rec.completed_segments) == 1
+
+
+@pytest.mark.parametrize("said, line", [("Redo", 1), ("Nice, but redo that please", 1), ("He opens the redo", 2)])
+def test_a_spoken_redo_picks_the_right_line(rec, said, line):
+    rec.redo_trigger = "oops, redo"
+    finish_first_line(rec)
+    hear(rec, voice(1, 0.3), quiet(0.6))
+    rec._whisper_model.text = said
+    rec._check_take()
+    assert rec.said[-1] == ("REDO", line)
+    assert len(rec.completed_segments) == line - 1
+
+
+def test_the_button_keeps_to_the_line_being_read(rec):
+    finish_first_line(rec)
+    hear(rec, voice(1, 0.3))                # the next line has been started
+    rec.trigger_redo()
+    assert rec.said[-1] == ("REDO", 2) and len(rec.completed_segments) == 1
+
+
+def test_the_last_line_can_still_be_redone(rec):
+    rec.redo_trigger = "oops, redo"
+    rec.current_line_index = 1
+    hear(rec, voice(2), quiet(0.6))
+    rec._whisper_model.text = "He opens the door."
+    rec._check_take()
+    assert rec.said[-1][1] is None and rec.recording
+    hear(rec, voice(1, 0.3), quiet(0.6))
+    rec._whisper_model.text = "Re-do."
+    rec._check_take()
+    assert rec.said[-1] == ("REDO", 2) and rec.completed_segments == []
+
+
+def test_next_line_keeps_a_line_that_wasnt_recognised(rec):
+    assert rec.accept_line() is False       # nothing said yet
+    hear(rec, voice(2))
+    assert rec.accept_line() is True
+    assert rec.said[-1][1] == 2
+    saved = np.array(rec.completed_segments[0]["audio"].get_array_of_samples())
+    assert np.count_nonzero(saved) == 2 * RATE
 
 
 def test_no_redo_word_or_one_in_the_script_never_restarts_a_line(rec):
