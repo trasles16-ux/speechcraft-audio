@@ -31,9 +31,6 @@ Both dialogs are pure UI: no callback back to ``SpeechCraftFrame``
 beyond what the dialog returns through ``ShowModal()``.
 """
 
-import os
-import time
-
 import wx
 
 # Accessibility helpers. Same conventions as effects_dialogs.py so
@@ -242,7 +239,7 @@ class RecordingDialog(wx.Dialog):
 class StudioRecordingDialog(wx.Dialog):
     """Main director dialog for studio recording with full controls"""
     
-    def __init__(self, parent, script_lines, input_device_id=None, use_second_monitor=False, use_network_monitor=False):
+    def __init__(self, parent, script_lines, input_device_id=None, use_second_monitor=False, use_network_monitor=False, work=None):
         super().__init__(parent, title="Studio Recording - Director Control", size=(700, 600))
         # Accessible name: NVDA otherwise reads 'dialog'.
         name_dialog(self, "Studio Recording Director Control")
@@ -253,6 +250,7 @@ class StudioRecordingDialog(wx.Dialog):
         self._destroyed = False
 
         self.script_lines = script_lines
+        self.work = work  # earlier recordings of this script to carry on with, see studio_work.py
         self.input_device_id = input_device_id
         self.studio_recorder = None
         self.recording = False
@@ -260,7 +258,7 @@ class StudioRecordingDialog(wx.Dialog):
         self.use_network_monitor = use_network_monitor
         self.voice_actor_monitor = None
         self.network_server = None
-        self._lines_loaded = 0  # finished lines already sent to the editor
+        self._audio_loaded = None  # which version of the recording the editor has
 
         self.init_ui()
         
@@ -413,18 +411,37 @@ class StudioRecordingDialog(wx.Dialog):
             
     def on_director_play(self, event):
         """Director play control"""
+        self._load_into_editor()
         if hasattr(self.GetParent(), 'on_play_pause'):
             self.GetParent().on_play_pause(None)
             
+    def _load_into_editor(self):
+        """Give the editor the recording so far, when it has changed: every
+        finished line in its place in the film. Only before playing, because
+        it takes longer and longer as the recording grows."""
+        editor, recorder = self.GetParent(), self.studio_recorder
+        if not recorder or not hasattr(editor, 'load_audio_from_segment') or getattr(editor, '_playing', False):
+            return
+        version = recorder.audio_version
+        if version == self._audio_loaded:
+            return
+        with wx.BusyCursor():
+            audio = recorder.get_progressive_audio()
+            if audio is not None:
+                editor.load_audio_from_segment(
+                    audio, name=f"Studio Recording ({recorder.get_progress()['completed_lines']} lines)",
+                    studio=True)
+        self._audio_loaded = version
+
     def on_director_stop(self, event):
         """Director stop control"""
         if hasattr(self.GetParent(), 'on_stop'):
             self.GetParent().on_stop(None)
             
-    def show_line(self, line, redo=False):
+    def show_line(self, line, redo=False, missing=0):
         """The line to read now, on the screen and the Braille display."""
         import reading_line
-        text = reading_line.line_text(line.line_number, line.description, redo) if line else reading_line.ALL_DONE
+        text = reading_line.line_text(line.line_number, line.description, redo) if line else reading_line.end_text(missing)
         if not redo and self.line_to_read.GetValue() == f"Redo {text}":
             return  # Still the same attempt: don't send the reader back to the start
         reading_line.show(self.line_to_read, text, again=redo)
@@ -464,10 +481,29 @@ class StudioRecordingDialog(wx.Dialog):
         line_font = self.line_to_read.GetFont()
         line_font.SetPointSize(14)
         self.line_to_read.SetFont(line_font)
-        first = self.script_lines[0] if self.script_lines else None
-        if hasattr(first, "description"):
-            self.show_line(first)
         vbox.Add(self.line_to_read, 0, wx.EXPAND | wx.ALL, 10)
+
+        # Where to start: the first line that isn't recorded yet, or any other
+        start_box = wx.BoxSizer(wx.HORIZONTAL)
+        start_label = wx.StaticText(self, label="Start at line:")
+        name_widget(start_label, "Start at line label")
+        start_box.Add(start_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 5)
+        done = self.work.finished() if self.work else set()
+        self.start_at = wx.Choice(self, choices=[
+            f"{getattr(line, 'line_number', i + 1)}{', recorded' if i in done else ''}: "
+            f"{' '.join(str(getattr(line, 'description', line)).split())[:80]}"
+            for i, line in enumerate(self.script_lines)])
+        self.start_at.SetName("Start at line")
+        self.start_at.Bind(wx.EVT_CHOICE, self.on_start_at)
+        start_box.Add(self.start_at, 1, wx.ALL, 5)
+        vbox.Add(start_box, 0, wx.EXPAND | wx.ALL, 5)
+        self.skip_recorded = wx.CheckBox(self, label="After each line, skip lines that are already recorded")
+        self.skip_recorded.SetName("After each line, skip lines that are already recorded")
+        self.skip_recorded.SetValue(True)
+        vbox.Add(self.skip_recorded, 0, wx.LEFT | wx.BOTTOM, 10)
+        if self.script_lines:
+            self.start_at.SetSelection(self.work.first_to_record() if self.work else 0)
+            self.on_start_at(None)
 
         # Audio controls for director
         audio_box = wx.StaticBox(self, label="Audio Controls")
@@ -579,30 +615,47 @@ class StudioRecordingDialog(wx.Dialog):
         
         self.SetSizer(vbox)
         
+    def on_start_at(self, event):
+        """Show the line that recording will start with"""
+        line = self.script_lines[self.start_at.GetSelection()]
+        if hasattr(line, "description"):
+            self.show_line(line)
+
     def on_start_recording(self, event):
         """Start the studio recording session"""
         try:
             import studio_recorder
+            import studio_work
             
+            if self.work is None:
+                self.work = studio_work.StudioWork.new(self.script_lines)
+            start_at = max(0, self.start_at.GetSelection())
             redo_word = self.redo_word.GetValue().strip().lower()
             self.studio_recorder = studio_recorder.StudioRecorder(
                 script_lines=self.script_lines,
                 redo_trigger=redo_word,
                 progress_callback=self.on_progress_update,
-                keep_in=os.path.join(os.path.expanduser("~"), "Documents", "SpeechCraft Studio Takes",
-                                     time.strftime("%Y-%m-%d %H.%M.%S"))
+                keep_in=self.work.folder,
+                work=self.work,
+                start_at=start_at,
+                skip_recorded=self.skip_recorded.GetValue()
             )
             
-            if self.studio_recorder.start_studio_session(self.input_device_id):
+            with wx.BusyCursor():   # the earlier lines are read in first
+                started = self.studio_recorder.start_studio_session(self.input_device_id)
+            if started:
                 self.recording = True
-                self._lines_loaded = 0
-                self.show_line(self.script_lines[0])
+                self._audio_loaded = None
+                first = self.script_lines[start_at]
+                self.show_line(first)
                 self.line_to_read.SetFocus()
                 self.start_btn.Enable(False)
                 self.redo_btn.Enable(True)
                 self.next_btn.Enable(True)
                 self.stop_btn.Enable(True)
                 self.redo_word.Enable(False)
+                self.start_at.Enable(False)
+                self.skip_recorded.Enable(False)
                 
                 self.progress_text.SetLabel("Recording in progress...")
                 # v1.3.6: re-call SetName so NVDA re-announces progress state
@@ -615,12 +668,11 @@ class StudioRecordingDialog(wx.Dialog):
                     
                 # Update network clients
                 if self.network_server:
-                    first = self.script_lines[0]
                     self.network_server.broadcast_update({
                         'status': 'Recording in progress...',
                         'current_line': {'line_number': first.line_number, 'description': first.description,
                                          'time_in_ms': first.time_in_ms, 'time_out_ms': first.time_out_ms},
-                        'progress': {'current_line': 1, 'total_lines': len(self.script_lines), 'progress_percent': 0}
+                        'progress': self.studio_recorder.get_progress()
                     })
             else:
                 wx.MessageBox("Failed to start recording session.", "Error", wx.ICON_ERROR)
@@ -644,6 +696,8 @@ class StudioRecordingDialog(wx.Dialog):
             self.next_btn.Enable(False)
             self.stop_btn.Enable(False)
             self.redo_word.Enable(True)
+            self.start_at.Enable(True)
+            self.skip_recorded.Enable(True)
             
             self.progress_text.SetLabel("Recording completed!")
             # v1.3.6: re-call SetName so NVDA re-announces completion state
@@ -696,8 +750,10 @@ class StudioRecordingDialog(wx.Dialog):
             f"({progress['completed_lines']} completed)"
         )
         all_done = progress['current_line'] > progress['total_lines']
+        missing = progress['total_lines'] - progress['completed_lines']
         if all_done:
-            progress_label = f"All {progress['total_lines']} lines recorded. Press Stop & Finish."
+            progress_label = (f"End of the script. {missing} of {progress['total_lines']} lines aren't recorded yet."
+                              if missing else f"All {progress['total_lines']} lines recorded.") + " Press Stop & Finish."
         self.progress_text.SetLabel(progress_label)
         # v1.3.6: re-call SetName so NVDA re-announces on every progress tick
         self.progress_text.SetName(
@@ -706,7 +762,9 @@ class StudioRecordingDialog(wx.Dialog):
         )
 
         if all_done:
-            self.progress_text.SetName("Recording progress text, all lines recorded, press Stop and Finish")
+            self.progress_text.SetName(
+                f"Recording progress text, end of the script, {missing} lines not recorded, press Stop and Finish"
+                if missing else "Recording progress text, all lines recorded, press Stop and Finish")
 
         # Update transcription
         if transcription == "REDO":
@@ -717,26 +775,7 @@ class StudioRecordingDialog(wx.Dialog):
             self.transcription_text.SetValue(current_text + "\n" + transcription)
 
         # Update current line
-        self.show_line(current_line, redo=transcription == "REDO")
-
-        # ── Progressive audio update ────────────────────────────────────────────
-        # After each line completes, load the progressive audio into the main
-        # editor so the director can hit Play and hear the recording building up
-        # in real time — lines 1 through N placed at their correct time
-        # positions, with silence where lines N+1 onwards will go.
-        # A finished line counts once it has been cut down to the line itself.
-        ready = progress.get('ready_lines', progress['completed_lines'])
-        if self.studio_recorder and ready != self._lines_loaded:
-            self._lines_loaded = ready
-            progressive = self.studio_recorder.get_progressive_audio()
-            if progressive is not None:
-                editor = self.GetParent()
-                if hasattr(editor, 'load_audio_from_segment'):
-                    editor.load_audio_from_segment(
-                        progressive,
-                        name=f"Studio Recording ({ready} lines)"
-                    )
-        # ── End progressive audio update ───────────────────────────────────────
+        self.show_line(current_line, redo=transcription == "REDO", missing=missing)
         
         # Update voice actor monitor if active
         if self.voice_actor_monitor and self.voice_actor_monitor.IsShown():
@@ -749,7 +788,7 @@ class StudioRecordingDialog(wx.Dialog):
                 f"of {progress['total_lines']}, {progress['completed_lines']} completed"
             )
             if all_done:
-                self.actor_progress_text.SetName(f"Session progress, all {progress['total_lines']} lines recorded")
+                self.actor_progress_text.SetName(f"Session progress. {progress_label}")
 
             if transcription == "REDO":
                 self.actor_status.SetLabel("Redo in progress...")
@@ -765,7 +804,7 @@ class StudioRecordingDialog(wx.Dialog):
                     current_line.line_number, current_line.description, transcription == "REDO"))
                 
             else:
-                self.actor_current_line.SetValue("All lines completed!")
+                self.actor_current_line.SetValue(progress_label)
                     
         # Update network clients
         if self.network_server:

@@ -18,6 +18,13 @@ import wx
 ALL_DONE = "All lines recorded. Press Stop and Finish."
 
 
+def end_text(missing: int) -> str:
+    """What to show when there's no next line."""
+    if not missing:
+        return ALL_DONE
+    return f"End of the script, {missing} {'line' if missing == 1 else 'lines'} not recorded. Press Stop and Finish."
+
+
 def line_text(number, text: str, redo: bool = False) -> str:
     """One unbroken line, short at the front to leave cells for the script."""
     return f"{'Redo ' if redo else ''}{number}: {' '.join(str(text).split())}"

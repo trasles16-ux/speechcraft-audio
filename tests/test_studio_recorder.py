@@ -189,7 +189,7 @@ def test_the_button_keeps_to_the_line_being_read(rec):
 
 def test_the_last_line_can_still_be_redone(rec):
     rec.redo_trigger = "oops, redo"
-    rec.current_line_index = 1
+    rec.current_line_index, rec.skip_recorded = 1, False
     hear(rec, voice(2), quiet(0.6))
     rec._whisper_model.text = "He opens the door."
     rec._check_take()
@@ -384,17 +384,28 @@ def test_cancelling_the_window_stops_the_recorder(wx_app):
     assert stopped == [True]
 
 
-def test_the_window_loads_each_finished_line_once_and_says_when_all_are_done(wx_app):
+def test_the_window_loads_the_recording_to_play_it_and_says_when_all_are_done(wx_app):
     pytest.importorskip("wx")
     from dialogs.recording_dialogs import StudioRecordingDialog
     dlg = StudioRecordingDialog(None, [])
-    asked = []
-    dlg.studio_recorder = Obj(get_progressive_audio=lambda: asked.append(True))
+    loaded = []
+    editor = Obj(load_audio_from_segment=lambda audio, name, studio: loaded.append((audio, name)), _playing=False)
+    dlg.GetParent = lambda: editor
+    dlg.studio_recorder = Obj(get_progressive_audio=lambda: "sound", audio_version=1,
+                              get_progress=lambda: {"completed_lines": 1})
     try:
-        for done, current in ((0, 1), (1, 2), (1, 2), (2, 3)):
+        for done, current in ((0, 1), (1, 2), (1, 3), (2, 3)):
             dlg._update_ui({"progress_percent": 50 * done, "current_line": current, "total_lines": 2,
                             "completed_lines": done}, "text", None)
-        assert len(asked) == 2
+            if (done, current) == (1, 3):
+                assert dlg.progress_text.GetLabel().startswith("End of the script. 1 of 2 lines aren't")
+                assert dlg.line_to_read.GetValue().startswith("End of the script, 1 line not recorded")
+        assert loaded == []         # it would freeze the window after every line
+        dlg.on_director_play(None)
+        dlg.on_director_play(None)  # nothing new
+        editor._playing, dlg.studio_recorder.audio_version = True, 2
+        dlg.on_director_play(None)  # that pauses
+        assert loaded == [("sound", "Studio Recording (1 lines)")]
         assert dlg.progress_text.GetLabel().startswith("All 2 lines recorded")
         assert "all lines recorded" in dlg.progress_text.GetName()
     finally:
