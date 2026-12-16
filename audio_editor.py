@@ -3558,20 +3558,6 @@ def _find_piper() -> str | None:
     candidate = os.path.join(here, "piper.exe")
     return candidate if os.path.exists(candidate) else None
 
-        
-    def get_session_report(self):
-        """Get the session report"""
-        return getattr(self, 'session_report', "No session data available.")
-        
-    def Destroy(self):
-        """Clean up voice actor monitor, network server and braille when dialog is destroyed"""
-        if self.voice_actor_monitor:
-            self.voice_actor_monitor.Destroy()
-        if self.network_server:
-            self.network_server.stop_server()
-        if hasattr(self, 'braille') and self.braille:
-            self.braille.clear()
-        super().Destroy()
 
 if __name__ == "__main__":
     main()

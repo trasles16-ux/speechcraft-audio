@@ -6,6 +6,8 @@ Server (NetworkMonitorServer):
   Runs on the director's machine (audio_editor.py side).
   Listens on port 8765, broadcasts JSON updates to all connected monitors.
   Handles multiple simultaneous client connections.
+  Sends nothing until the other computer gives the session's pairing code
+  (monitor_pairing.py).
 
 Client (NetworkMonitorClient):
   Standalone wx.Frame that connects to the director's machine.
@@ -20,21 +22,28 @@ import time
 import wx
 import sys
 
+import monitor_pairing
+
+MAX_WAITING = 20  # computers that may be pairing at the same time
+
 
 class NetworkMonitorServer:
     """Server that broadcasts studio session data to remote monitors.
     
-    Runs on the director's machine. The StudioRecorder calls
+    Runs on the director's machine. The StudioRecordingDialog calls
     broadcast_update() whenever state changes, and all connected
     monitor clients receive the update via TCP JSON stream.
     """
     
-    def __init__(self, port=8765):
+    def __init__(self, port=8765, host='0.0.0.0'):
         self.port = port
+        self.host = host
         self.running = False
         self.clients = []  # [socket, ...]
         self.clients_lock = threading.Lock()  # Guards all client list operations
         self.server_socket = None
+        self.gatekeeper = monitor_pairing.Gatekeeper()
+        self._waiting = threading.BoundedSemaphore(MAX_WAITING)
         self.current_data = {
             'status': 'Ready',
             'current_line': None,
@@ -46,13 +55,22 @@ class NetworkMonitorServer:
             'transcription': ''
         }
     
+    @property
+    def pairing_code(self):
+        """This session's code, as the director reads it out."""
+        return monitor_pairing.shown(self.gatekeeper.code)
+
     def start_server(self):
         """Start the TCP server and return the LAN IP address for clients."""
         try:
             self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            # Bind to all interfaces so voice actor can connect from any machine on LAN
-            self.server_socket.bind(('0.0.0.0', self.port))
+            if sys.platform != "win32":
+                # On Windows this would let another program share the port.
+                self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            # All interfaces, so the voice actor can connect from any machine on
+            # the LAN. The pairing code decides who gets in.
+            self.server_socket.bind((self.host, self.port))
+            self.port = self.server_socket.getsockname()[1]
             self.server_socket.listen(5)
             self.server_socket.settimeout(1.0)  # Poll every 1s for clean shutdown
             self.running = True
@@ -114,11 +132,11 @@ class NetworkMonitorServer:
                 client_socket, addr = self.server_socket.accept()
                 # Enable keepalive so dead connections are detected quickly
                 client_socket.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-                print(f"Voice actor monitor connected from {addr}")
-                
-                with self.clients_lock:
-                    self.clients.append(client_socket)
-                
+
+                if not self._waiting.acquire(blocking=False):
+                    client_socket.close()
+                    continue
+
                 threading.Thread(
                     target=self._handle_client,
                     args=(client_socket, addr),
@@ -133,54 +151,62 @@ class NetworkMonitorServer:
                 break
     
     def _handle_client(self, client_socket, addr):
-        """Handle individual client connection — send state, then wait for disconnect."""
+        """Pair with one computer, send it the current state, then wait for it to leave."""
         try:
-            # Send current state immediately on connect
-            self._send_to_client(client_socket, self.current_data)
-            
-            # Wait for disconnect (client will close the socket)
+            try:
+                paired = self.gatekeeper.admit(client_socket, addr[0])
+            finally:
+                self._waiting.release()
+            if not paired or not self.running:
+                return
+            print(f"Voice actor monitor paired from {addr}")
+
+            # Also the limit on sending, so a stuck computer can't hold up the director.
+            client_socket.settimeout(5.0)
+            with self.clients_lock:
+                self._send_to_client(client_socket, self.current_data)
+                self.clients.append(client_socket)
+
             while self.running:
-                time.sleep(1)
-                
+                try:
+                    if not client_socket.recv(1024):
+                        break  # The voice actor closed their monitor
+                except socket.timeout:
+                    continue
+
         except OSError:
             pass  # Client disconnected or network error
         finally:
-            with self.clients_lock:
-                if client_socket in self.clients:
-                    self.clients.remove(client_socket)
-            try:
-                client_socket.close()
-            except OSError:
-                pass
-    
-    def _send_to_client(self, client_socket, data):
-        """Send JSON data to a specific client. Removes client on error."""
+            self._drop(client_socket)
+
+    def _drop(self, client_socket):
+        with self.clients_lock:
+            if client_socket in self.clients:
+                self.clients.remove(client_socket)
         try:
-            message = json.dumps(data) + '\n'
-            client_socket.sendall(message.encode('utf-8'))
+            client_socket.close()
         except OSError:
-            # Remove dead client — caller may have already removed it, that's fine
-            with self.clients_lock:
-                if client_socket in self.clients:
-                    self.clients.remove(client_socket)
-            try:
-                client_socket.close()
-            except OSError:
-                pass
-    
+            pass
+
+    def _send_to_client(self, client_socket, data):
+        """Send JSON data to one paired client. OSError if it has gone."""
+        client_socket.sendall((json.dumps(data) + '\n').encode('utf-8'))
+
     def broadcast_update(self, data):
         """Broadcast update to all connected clients.
         
-        Called by StudioRecorder._broadcast() whenever state changes.
-        Thread-safe — holds lock while iterating over the client list.
+        Called by StudioRecordingDialog whenever state changes.
+        Thread-safe — copies the client list under the lock.
         """
-        self.current_data.update(data)
-        
         with self.clients_lock:
+            self.current_data.update(data)
             clients_snapshot = list(self.clients)
-        
+
         for client in clients_snapshot:
-            self._send_to_client(client, self.current_data)
+            try:
+                self._send_to_client(client, self.current_data)
+            except OSError:
+                self._drop(client)
     
     def stop_server(self):
         """Stop the server and disconnect all clients."""
@@ -209,7 +235,7 @@ class NetworkMonitorClient(wx.Frame):
     to display the current line on a braille display when connected.
     """
     
-    def __init__(self, server_ip, port=8765):
+    def __init__(self, server_ip, code, port=8765):
         super().__init__(None, title="Voice Actor Monitor (Network)", size=(600, 500))
         # v1.3.6: accessible names on every interactive widget so NVDA
         # announces a meaningful description instead of "staticText" /
@@ -221,6 +247,7 @@ class NetworkMonitorClient(wx.Frame):
         )
 
         self.server_ip = server_ip
+        self.code = code
         self.port = port
         self.socket = None
         self.connected = False
@@ -308,6 +335,11 @@ class NetworkMonitorClient(wx.Frame):
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
                 self.socket.settimeout(10.0)  # Initial connection timeout
                 self.socket.connect((self.server_ip, self.port))
+                outcome, first = monitor_pairing.pair(self.socket, self.code)
+                if outcome != "paired":
+                    self.socket.close()
+                    wx.CallAfter(self._not_paired, outcome)
+                    return
                 self.socket.settimeout(None)  # No timeout on recv after connect
                 self.connected = True
 
@@ -317,9 +349,9 @@ class NetworkMonitorClient(wx.Frame):
                     self.connection_status.SetName,
                     f"Connection status: connected to {self.server_ip}",
                 )
-                self._receive_data()
+                self._receive_data(first)
 
-            except OSError as e:
+            except (OSError, ValueError) as e:
                 wx.CallAfter(
                     self.connection_status.SetLabel,
                     f"Connection failed: {e}"
@@ -331,24 +363,41 @@ class NetworkMonitorClient(wx.Frame):
 
         threading.Thread(target=connect_worker, daemon=True).start()
 
-    def _receive_data(self):
+    def _not_paired(self, outcome):
+        """Say why, and offer another go when the code was wrong."""
+        if not self:
+            return  # The window was closed while it was pairing
+        problem = monitor_pairing.PROBLEMS[outcome]
+        self.connection_status.SetLabel(problem)
+        self.connection_status.SetName(f"Connection status: {problem}")
+        if outcome == "wrong":
+            code = ask_for_code(self, problem)
+            if code:
+                self.code = code
+                self.connection_status.SetLabel("Connecting...")
+                self.connection_status.SetName("Connection status, connecting")
+                self.connect_to_server()
+        else:
+            wx.MessageBox(problem, "Not connected", wx.ICON_WARNING, self)
+
+    def _receive_data(self, first=b""):
         """Receive JSON updates from the server and update the UI."""
-        buffer = ""
+        buffer = first
         while self.connected:
             try:
-                data = self.socket.recv(4096).decode('utf-8')
-                if not data:
-                    break  # Server closed connection
-
-                buffer += data
-                while '\n' in buffer:
-                    line, buffer = buffer.split('\n', 1)
+                while b'\n' in buffer:
+                    line, buffer = buffer.split(b'\n', 1)
                     if line.strip():
                         try:
                             update = json.loads(line)
                             wx.CallAfter(self._update_ui, update)
-                        except json.JSONDecodeError:
+                        except ValueError:
                             pass
+
+                data = self.socket.recv(4096)
+                if not data:
+                    break  # Server closed connection
+                buffer += data
 
             except OSError:
                 break  # Network error or server closed connection
@@ -397,6 +446,13 @@ class NetworkMonitorClient(wx.Frame):
                 pass  # Braille not available — non-critical
 
 
+def ask_for_code(parent, problem=""):
+    """The pairing code from the director, or "" when cancelled."""
+    question = "Enter the pairing code shown on the director's computer (6 digits):"
+    with wx.TextEntryDialog(parent, f"{problem}\n\n{question}" if problem else question, "Pairing code") as dlg:
+        return monitor_pairing.clean(dlg.GetValue()) if dlg.ShowModal() == wx.ID_OK else ""
+
+
 def start_network_monitor_client():
     """Start the network monitor client application.
     
@@ -412,8 +468,9 @@ def start_network_monitor_client():
     )
     if dlg.ShowModal() == wx.ID_OK:
         server_ip = dlg.GetValue().strip()
-        if server_ip:
-            frame = NetworkMonitorClient(server_ip)
+        code = ask_for_code(None) if server_ip else ""
+        if code:
+            frame = NetworkMonitorClient(server_ip, code)
             frame.Show()
             app.MainLoop()
     

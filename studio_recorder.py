@@ -4,7 +4,8 @@ Provides live transcription, automatic line placement, and redo functionality.
 
 Scenario 1: One person — voice actor + director on same machine
 Scenario 2: Two people — director's monitor (audio_editor.py) + voice actor's monitor (voice_actor_client.py)
-           Voice actor's monitor connects via TCP socket to localhost:8765
+           The dialog passes progress on through network_monitor.py, which asks
+           for a pairing code. The recorder itself opens no connections.
 
 Uses Faster Whisper (local, offline) for SA-accent-aware transcription.
 """
@@ -17,8 +18,6 @@ import sounddevice as sd
 from pydub import AudioSegment
 import tempfile
 import os
-import socket
-import json
 
 # Faster Whisper — downloaded once, cached locally
 from faster_whisper import WhisperModel
@@ -72,11 +71,6 @@ class StudioRecorder:
         self.audio_thread = None
         self.transcription_thread = None
         
-        # Socket server for director/voice actor monitors
-        self._socket_server = None
-        self._socket_thread = None
-        self._client_sockets = []
-        
         # Redo flag — set by trigger_redo(), checked by transcription worker
         self._redo_pending = threading.Event()
         
@@ -111,9 +105,6 @@ class StudioRecorder:
         self.completed_segments = []
         self._redo_pending.clear()
         
-        # Start socket server for director/voice actor monitors
-        self._start_socket_server()
-        
         # Start audio processing thread
         self.audio_thread = threading.Thread(
             target=self._audio_worker,
@@ -128,12 +119,6 @@ class StudioRecorder:
             daemon=True
         )
         self.transcription_thread.start()
-        
-        self._broadcast({
-            'status': 'Recording',
-            'current_line': self._current_line_dict(),
-            'progress': self.get_progress()
-        })
         
         return True
     
@@ -150,17 +135,12 @@ class StudioRecorder:
         if self.transcription_thread:
             self.transcription_thread.join(timeout=2.0)
             
-        # Stop socket server
-        self._stop_socket_server()
-        
         return self.get_final_audio()
     
     def trigger_redo(self):
         """Manually trigger a redo of the current line.
         
-        Called by:
-          - Director pressing REDO in audio_editor.py
-          - Voice actor pressing REDO in voice_actor_client.py (via socket)
+        Called when the director presses Signal Redo.
         """
         if self.recording:
             print(f"Redo triggered for line {self.current_line_index + 1}")
@@ -173,12 +153,6 @@ class StudioRecorder:
                     "REDO",
                     self.get_current_line()
                 )
-            
-            self._broadcast({
-                'status': 'REDO',
-                'current_line': self._current_line_dict(),
-                'progress': self.get_progress()
-            })
     
     def get_current_line(self):
         """Get the current script line being recorded."""
@@ -339,22 +313,14 @@ class StudioRecorder:
         script_text = current_line.description.lower()
         similarity = self._calculate_similarity(text, script_text)
         
-        # Broadcast current transcription to monitors
-        self._broadcast({
-            'status': 'transcribing',
-            'transcription': text,
-            'similarity': round(similarity, 2),
-            'current_line': self._current_line_dict(),
-            'progress': self.get_progress()
-        })
-        
         # If similarity is high enough, consider line complete
         if similarity > 0.65:  # 65% similarity threshold
             self._complete_current_line()
         
         # Update progress callback
         if self.progress_callback:
-            self.progress_callback(self.get_progress(), text, current_line)
+            # The line to read now: the next one, if this one is done.
+            self.progress_callback(self.get_progress(), text, self.get_current_line())
     
     def _calculate_similarity(self, text1, text2):
         """Calculate similarity between two texts."""
@@ -393,12 +359,6 @@ class StudioRecorder:
         # Check if session is complete
         if self.current_line_index >= len(self.script_lines):
             self.recording = False
-        
-        self._broadcast({
-            'status': 'line_complete' if self.recording else 'session_complete',
-            'current_line': self._current_line_dict(),
-            'progress': self.get_progress()
-        })
     
     def _handle_redo(self):
         """Handle redo request."""
@@ -467,90 +427,6 @@ class StudioRecorder:
             report += f"  Line {line.line_number}: {line.description[:50]}...\n"
             
         return report
-    
-    # ── Socket server (director + voice actor monitors) ──────────────────────
-    
-    def _start_socket_server(self, port=8765):
-        """Start TCP socket server for director/voice actor monitor connections."""
-        self._socket_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._socket_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._socket_server.bind(('0.0.0.0', port))
-        self._socket_server.listen(5)
-        self._socket_server.settimeout(0.5)  # Poll every 0.5s for clean shutdown
-        
-        self._client_sockets = []
-        self._running = True
-        
-        self._socket_thread = threading.Thread(target=self._socket_worker, daemon=True)
-        self._socket_thread.start()
-    
-    def _socket_worker(self):
-        """Accept client connections and broadcast updates."""
-        while self._running:
-            try:
-                client, addr = self._socket_server.accept()
-                self._client_sockets.append(client)
-                print(f"Monitor connected: {addr}")
-            except socket.timeout:
-                continue
-            except Exception as e:
-                print(f"Socket server error: {e}")
-                break
-        
-        # Clean up disconnected clients
-        self._client_sockets = [
-            c for c in self._client_sockets if c.fileno() != -1
-        ]
-    
-    def _broadcast(self, data):
-        """Broadcast JSON update to all connected monitors."""
-        if not self._client_sockets:
-            return
-        
-        message = json.dumps(data) + '\n'
-        dead = []
-        
-        for client in self._client_sockets:
-            try:
-                client.sendall(message.encode('utf-8'))
-            except Exception:
-                dead.append(client)
-        
-        # Remove dead clients
-        for client in dead:
-            try:
-                client.close()
-            except Exception:
-                pass
-            self._client_sockets.remove(client)
-    
-    def _stop_socket_server(self):
-        """Stop the socket server."""
-        self._running = False
-        if self._socket_server:
-            try:
-                self._socket_server.close()
-            except Exception:
-                pass
-        self._client_sockets = []
-    
-    def _current_line_dict(self):
-        """Return current line as a dict for JSON broadcast."""
-        line = self.get_current_line()
-        if not line:
-            return None
-        return {
-            'line_number': line.line_number,
-            'description': line.description,
-            'time_in_ms': line.time_in_ms,
-            'time_out_ms': line.time_out_ms
-        }
-    
-    # ── Remote redo (called by director via socket) ──────────────────────────
-    
-    def remote_redo(self):
-        """Handle a redo request from the director's monitor."""
-        self.trigger_redo()
 
 
 # ── Script line helper ──────────────────────────────────────────────────────
