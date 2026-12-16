@@ -31,6 +31,9 @@ Both dialogs are pure UI: no callback back to ``SpeechCraftFrame``
 beyond what the dialog returns through ``ShowModal()``.
 """
 
+import os
+import time
+
 import wx
 
 # Accessibility helpers. Same conventions as effects_dialogs.py so
@@ -276,6 +279,7 @@ class StudioRecordingDialog(wx.Dialog):
         if self.studio_recorder and self.recording:
             # Cancelled while recording: let go of the microphone.
             self.recording = False
+            self.studio_recorder.cancelled = True
             self.studio_recorder.stop_studio_session()
         if self.voice_actor_monitor:
             self.voice_actor_monitor.Destroy()
@@ -584,7 +588,9 @@ class StudioRecordingDialog(wx.Dialog):
             self.studio_recorder = studio_recorder.StudioRecorder(
                 script_lines=self.script_lines,
                 redo_trigger=redo_word,
-                progress_callback=self.on_progress_update
+                progress_callback=self.on_progress_update,
+                keep_in=os.path.join(os.path.expanduser("~"), "Documents", "SpeechCraft Studio Takes",
+                                     time.strftime("%Y-%m-%d %H.%M.%S"))
             )
             
             if self.studio_recorder.start_studio_session(self.input_device_id):
@@ -627,7 +633,9 @@ class StudioRecordingDialog(wx.Dialog):
     def on_stop_recording(self, event):
         """Stop the recording session"""
         if self.studio_recorder and self.recording:
-            self.final_audio = self.studio_recorder.stop_studio_session()
+            # A few seconds: the last line is still cut down to itself.
+            with wx.BusyCursor():
+                self.final_audio = self.studio_recorder.stop_studio_session()
             self.session_report = self.studio_recorder.get_session_report()
             
             self.recording = False
@@ -716,15 +724,17 @@ class StudioRecordingDialog(wx.Dialog):
         # editor so the director can hit Play and hear the recording building up
         # in real time — lines 1 through N placed at their correct time
         # positions, with silence where lines N+1 onwards will go.
-        if self.studio_recorder and progress['completed_lines'] != self._lines_loaded:
-            self._lines_loaded = progress['completed_lines']
+        # A finished line counts once it has been cut down to the line itself.
+        ready = progress.get('ready_lines', progress['completed_lines'])
+        if self.studio_recorder and ready != self._lines_loaded:
+            self._lines_loaded = ready
             progressive = self.studio_recorder.get_progressive_audio()
             if progressive is not None:
                 editor = self.GetParent()
                 if hasattr(editor, 'load_audio_from_segment'):
                     editor.load_audio_from_segment(
                         progressive,
-                        name=f"Studio Recording ({progress['completed_lines']} lines)"
+                        name=f"Studio Recording ({ready} lines)"
                     )
         # ── End progressive audio update ───────────────────────────────────────
         

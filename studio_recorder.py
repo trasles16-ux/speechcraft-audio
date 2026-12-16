@@ -15,9 +15,12 @@ transcribed and compared with the script. When it matches, the take is saved
 and the next line starts with whatever was heard after it. Sound leaves the
 take only when it's saved, when the line is redone, or when nothing was said
 in it. Stopping saves an unfinished take too, and the report says so.
+
+Once the next line is on show, the saved take is cut down to the line itself
+(take_tidy.py). With ``keep_in`` the uncut take goes into that folder first.
 """
 
-import re
+import os
 import threading
 import time
 import numpy as np
@@ -26,6 +29,8 @@ from pydub import AudioSegment
 
 # Faster Whisper — downloaded once, cached locally
 from faster_whisper import WhisperModel
+
+from take_tidy import last_attempt, loudness, plain, tidy
 
 
 RECORD_RATE = 48000  # what's saved: the usual rate for video and broadcast
@@ -55,6 +60,7 @@ class StudioRecorder:
         progress_callback: Function called on transcription progress
         whisper_model: "tiny", "base", "small" (default: "small" — best for SA accents)
         device: "cpu" or "cuda" (auto-detected)
+        keep_in: Folder for the uncut takes, made when needed (default: not kept)
     """
     
     def __init__(
@@ -63,7 +69,8 @@ class StudioRecorder:
         redo_trigger="oops",
         progress_callback=None,
         whisper_model="small",
-        device=None
+        device=None,
+        keep_in=None
     ):
         self.script_lines = script_lines or []
         self.redo_trigger = redo_trigger.lower()
@@ -89,6 +96,12 @@ class StudioRecorder:
         self._checked_to = 0    # samples already transcribed
         self._matched = False   # what's been transcribed matches the script
         self._last_text = ""
+        self._after_redo = False    # the take starts with a redo
+        self._words = None      # (word, start, end) for what's been transcribed
+        self._to_tidy = []      # (segment or None, line number, uncut samples, words)
+        self.keep_in = keep_in
+        self.cancelled = False  # don't spend time on takes nobody will use
+        self._keep_problem = ""
         self._can_go_back = False  # a line was just finished, and may still be redone
         
         # Whisper model — loaded lazily on first use
@@ -131,6 +144,7 @@ class StudioRecorder:
             
         self.current_line_index = 0
         self.completed_segments = []
+        self._to_tidy = []
         self._can_go_back = False
         self._new_take([])
         
@@ -157,8 +171,12 @@ class StudioRecorder:
         self.recording = False
         self._close_stream()
         if self.transcription_thread:
-            self.transcription_thread.join(timeout=2.0)
+            # The model may still be loading: don't wait for that.
+            waits = self.cancelled or self._whisper_model is None
+            self.transcription_thread.join(timeout=2.0 if waits else 30.0)
         self._save_unfinished_take()
+        while self._tidy_next():
+            pass
         return self.get_final_audio()
     
     def _open_stream(self, input_device_id, rate):
@@ -217,17 +235,17 @@ class StudioRecorder:
     def _has_speech(self):
         """Something was said in the current take. Lock held."""
         samples = np.concatenate(self._take) if self._take else np.zeros(0, dtype=np.float32)
-        loud, size, top = self._loudness(samples)
+        loud, size, top = loudness(samples, self.sample_rate)
         return bool(loud.sum() * size >= self.sample_rate * 0.3 and top >= 0.01)
     
     def _started_line(self, heard):
         """What was heard is the beginning of the current line, rather than
         somebody talking about the last one."""
         line = self.get_current_line()
-        heard = self._plain(heard)
+        heard = plain(heard)
         if not line or not heard:
             return False
-        script = self._plain(line.description)
+        script = plain(line.description)
         return self._calculate_similarity(heard, script[:len(heard) + 5]) > 0.5
     
     def _back_to_the_line(self, started):
@@ -252,6 +270,7 @@ class StudioRecorder:
         return {
             'total_lines': total_lines,
             'completed_lines': completed,
+            'ready_lines': sum(1 for seg in self.completed_segments if seg['ready']),
             'current_line': current + 1,
             'progress_percent': (completed / total_lines * 100) if total_lines > 0 else 0
         }
@@ -263,13 +282,15 @@ class StudioRecorder:
     
     # ── The take ──────────────────────────────────────────────────────────────
     
-    def _new_take(self, blocks):
+    def _new_take(self, blocks, after_redo=False):
         """Start a take with these blocks. Call with the lock held."""
         self._take = blocks
+        self._after_redo = after_redo
         self._take_id += 1
         self._checked_to = 0
         self._matched = False
         self._last_text = ""
+        self._words = None
     
     def _audio_callback(self, indata, frames, time_info, status):
         """Callback for audio input. Adds to the current take."""
@@ -279,33 +300,32 @@ class StudioRecorder:
             with self._lock:
                 self._take.append(indata[:, 0].copy())
     
-    def _loudness(self, samples):
-        """(which frames are loud, samples in a frame, the loud level)."""
-        size = int(self.sample_rate * 0.03)
-        count = len(samples) // size
-        if not count:
-            return np.zeros(0, dtype=bool), size, 0.0
-        levels = np.sqrt(np.mean(samples[:count * size].reshape(count, size) ** 2, axis=1))
-        top = float(np.percentile(levels, 95))
-        # About 22 dB under the voice, and never as low as a silent microphone.
-        return levels > max(0.003, top * 0.08), size, top
+    def _as_audio(self, samples):
+        pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16)
+        return AudioSegment(pcm.tobytes(), frame_rate=self.sample_rate,
+                            sample_width=2, channels=self.channels)
     
-    def _save(self, samples, checked):
-        """Keep a line's audio, without the quiet around it. Lock held."""
-        loud, size, _ = self._loudness(samples)
+    def _save(self, samples, checked, words=None):
+        """Keep a line's audio, without the quiet around it. The worker cuts
+        it down to the line itself afterwards. Lock held."""
+        whole = samples
+        loud, size, _ = loudness(samples, self.sample_rate)
         where = np.flatnonzero(loud)
         if len(where):
             first = max(0, where[0] * size - int(self.sample_rate * 0.15))
             last = (where[-1] + 1) * size + int(self.sample_rate * 0.25)
             samples = samples[first:last]
-        pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16)
-        self.completed_segments.append({
+        line = self.script_lines[self.current_line_index]
+        segment = {
             'line_index': self.current_line_index,
-            'script_line': self.script_lines[self.current_line_index],
-            'audio': AudioSegment(pcm.tobytes(), frame_rate=self.sample_rate,
-                                  sample_width=2, channels=self.channels),
+            'script_line': line,
+            'audio': self._as_audio(samples),
             'checked': checked,
-        })
+            'ready': False,     # not cut down to the line yet
+            'left_out': 0.0,    # seconds
+        }
+        self.completed_segments.append(segment)
+        self._to_tidy.append((segment, line.line_number, whole, words))
         self.current_line_index += 1
     
     def _save_unfinished_take(self):
@@ -314,6 +334,46 @@ class StudioRecorder:
             if self.get_current_line() and (self._last_text or self._has_speech()):
                 self._save(np.concatenate(self._take), checked=self._matched)
             self._new_take([])
+    
+    def _tidy_next(self):
+        """Cut the oldest waiting take down to its line. False if none waits."""
+        with self._lock:
+            if not self._to_tidy:
+                return False
+            segment, number, samples, words = self._to_tidy.pop(0)
+        self._keep_untouched(number, samples)
+        if segment is None or self.cancelled:
+            return True
+        audio = None
+        try:
+            if self._whisper_model is not None:
+                audio = self._as_audio(tidy(samples, self.sample_rate, segment['script_line'].description,
+                                            self._listen, words))
+        except Exception as e:
+            print(f"Line {number} keeps its pauses: {e}")
+        with self._lock:
+            if audio is not None:
+                segment['left_out'] = (len(segment['audio']) - len(audio)) / 1000
+                segment['audio'] = audio
+            segment['ready'] = True
+            wanted = any(segment is kept for kept in self.completed_segments)
+        if wanted and self.recording:
+            self._report(f"(Line {number} is ready to play)")
+        return True
+    
+    def _keep_untouched(self, number, samples):
+        """The take as it was recorded, in case a cut is wrong."""
+        if not self.keep_in:
+            return
+        try:
+            os.makedirs(self.keep_in, exist_ok=True)
+            take = 1
+            while os.path.exists(path := os.path.join(self.keep_in, f"Line {int(number):04} take {take}.wav")):
+                take += 1
+            self._as_audio(samples).export(path, format="wav").close()
+        except Exception as e:
+            self._keep_problem = str(e)
+            print(f"Keeping the uncut take of line {number}: {e}")
     
     # ── Transcription worker ──────────────────────────────────────────────────
     
@@ -324,6 +384,7 @@ class StudioRecorder:
             time.sleep(0.1)
             try:
                 self._check_take()
+                self._tidy_next()
             except Exception as e:
                 # The sound is kept, and saved when the session stops.
                 print(f"Transcription worker error: {e}")
@@ -343,16 +404,16 @@ class StudioRecorder:
                 return
             samples = np.concatenate(self._take)
             take_id, checked_to = self._take_id, self._checked_to
-            matched, last_text = self._matched, self._last_text
+            matched, last_text, words = self._matched, self._last_text, self._words
         
         new = len(samples) - checked_to
         if new < self.sample_rate * 0.5:
             return
-        loud, size, _ = self._loudness(samples)
+        loud, size, _ = loudness(samples, self.sample_rate)
         if not loud[checked_to // size:].any():
             # Quiet since the last look: a line that matched is finished.
             if matched and new >= self.sample_rate:
-                self._finish_line(take_id, samples, checked_to, f"(Line {line.line_number} saved)")
+                self._finish_line(take_id, samples, checked_to, f"(Line {line.line_number} saved)", words)
             elif not last_text and new >= self.sample_rate * 3:
                 self._drop_quiet_start(take_id, len(samples))
             return
@@ -360,14 +421,21 @@ class StudioRecorder:
         if not paused and new < self.sample_rate * 3:
             return
         
-        text, redo_at, before_redo = self._transcribe(samples)
+        text, redo_at, before_redo, words = self._transcribe(samples)
         if redo_at is not None:
             with self._lock:
                 if take_id != self._take_id:
                     return
-                self._back_to_the_line(self._started_line(before_redo))
-                self._new_take([np.concatenate(self._take)[redo_at:]])
-            self._report("REDO")
+                started = self._started_line(before_redo)
+                if started:     # in case the word was misheard
+                    self._to_tidy.append((None, line.line_number, samples[:redo_at], None))
+                self._back_to_the_line(started)
+                # The same redo heard again, or said twice: the line is back
+                # already, and the reader may be in the middle of it.
+                again = self._after_redo and not before_redo.strip()
+                self._new_take([np.concatenate(self._take)[redo_at:]], after_redo=True)
+            if not again:
+                self._report("REDO")
             return
         if not text or not line:
             self._drop_quiet_start(take_id, len(samples))
@@ -375,13 +443,13 @@ class StudioRecorder:
         
         matched, ends_right = self._compare(text, line.description)
         if matched and ((paused and ends_right) or text == last_text):
-            self._finish_line(take_id, samples, len(samples), text)
+            self._finish_line(take_id, samples, len(samples), text, words)
             return
         with self._lock:
             if take_id != self._take_id:
                 return  # Redone while it was being transcribed
             self._checked_to = len(samples)
-            self._matched, self._last_text = matched, text
+            self._matched, self._last_text, self._words = matched, text, words
         self._report(text)
     
     def _drop_quiet_start(self, take_id, seen):
@@ -389,55 +457,79 @@ class StudioRecorder:
         with self._lock:
             if take_id == self._take_id:
                 keep_from = max(0, seen - self.sample_rate)
-                self._new_take([np.concatenate(self._take)[keep_from:]])
+                self._new_take([np.concatenate(self._take)[keep_from:]], self._after_redo)
     
-    def _finish_line(self, take_id, samples, end, text):
+    def _finish_line(self, take_id, samples, end, text, words):
         """Save the take up to ``end``; what came after starts the next line."""
         with self._lock:
             if take_id != self._take_id:
                 return
             rest = np.concatenate(self._take)[end:]
-            self._save(samples[:end], checked=True)
+            self._save(samples[:end], checked=True, words=words)
             self._new_take([rest])
             self._can_go_back = True
         self._report(text)
     
-    def _transcribe(self, samples):
-        """(what was said, where a spoken redo word ends or None, what was
-        said before it)."""
+    def _hear(self, samples, hint=None):
+        """(what was said, [(word, start, end)]), the times in seconds."""
         segments, _ = self.whisper_model.transcribe(
             for_speech(samples, self.sample_rate),
             beam_size=5,
             language="en",
             word_timestamps=True,
             vad_filter=True,  # Voice activity detection — skips silence
-            vad_parameters=dict(min_silence_duration_ms=300)
+            vad_parameters=dict(min_silence_duration_ms=300),
+            initial_prompt=hint
         )
         segments = list(segments)
-        text = " ".join(seg.text for seg in segments).strip()
+        return (" ".join(seg.text for seg in segments).strip(),
+                [(word.word, word.start, word.end) for seg in segments for word in (seg.words or [])])
+    
+    def _listen(self, samples):
+        return self._hear(samples)[1]
+    
+    def _redo_hint(self):
+        """Whisper leaves words like "oops" out of its text, along with the
+        attempt before them. An example of one in a sentence helps."""
+        words = [word.strip() for word in self.redo_trigger.split(",") if word.strip()]
+        if not words:
+            return None
+        return " ".join(f"{word.capitalize()}!" for word in words) + \
+            f" He walks to the, {words[0]}, he walks to the door."
+    
+    def _transcribe(self, samples):
+        """(what was said, where a spoken redo word ends or None, what was
+        said before it, the words with their times)."""
+        text, words = self._hear(samples, self._redo_hint())
         line = self.get_current_line()
-        script = f" {self._plain(line.description)} " if line else ""
-        heard = f" {self._plain(text)} "
-        said = [word for word in map(self._plain, self.redo_trigger.split(","))
+        script = f" {plain(line.description)} " if line else ""
+        heard = f" {plain(text)} "
+        said = [word for word in map(plain, self.redo_trigger.split(","))
                 if word and f" {word} " in heard and f" {word} " not in script]   # not one in the line itself
         if not said:
-            return text, None, ""
+            return text, None, "", words
         last_words = {word.split()[-1] for word in said}
-        ends = [word.end for seg in segments for word in (seg.words or [])
-                if self._plain(word.word) in last_words]
-        end = min(len(samples), int(ends[-1] * self.sample_rate)) if ends else len(samples)
-        return text, end, heard[:min(heard.index(f" {word} ") for word in said)]
+        ends = [end for word, _, end in words if plain(word) in last_words]
+        end = self._after_the_word(samples, ends[-1]) if ends else len(samples)
+        return text, end, heard[:min(heard.index(f" {word} ") for word in said)], words
     
-    @staticmethod
-    def _plain(text):
-        """Lower-case words only, so punctuation doesn't count."""
-        return " ".join(re.findall(r"\w+", text.lower().replace("'", "").replace("\u2019", "").replace("-", "")))
+    def _after_the_word(self, samples, seconds):
+        """Where a word is really over. Whisper's times are often early, and
+        what's left of the word would be heard as the word again."""
+        loud, size, _ = loudness(samples, self.sample_rate)
+        at = int(seconds * self.sample_rate)
+        for frame in range(at // size, min(len(loud), (at + self.sample_rate // 2) // size)):
+            if not loud[frame:frame + 4].any():
+                return min(len(samples), frame * size)
+        return min(len(samples), at)
     
     def _compare(self, heard, script):
         """(it's this line and nearly all of it, its last word was said)."""
-        heard, script = self._plain(heard), self._plain(script)
+        heard, script = plain(heard).split(), plain(script)
         if not heard or not script:
             return False, False
+        first, end = last_attempt(heard, script.split())    # not the failed ones before it
+        heard = " ".join(heard[first:end])
         matched = self._calculate_similarity(heard, script) > 0.65 and len(heard) >= len(script) * 0.8
         ends_right = self._calculate_similarity(heard.split()[-1], script.split()[-1]) > 0.6
         return matched, ends_right
@@ -492,7 +584,12 @@ class StudioRecorder:
         report += f"Completed Lines: {completed}\n"
         if unchecked:
             report += f"Kept but not recognised: {unchecked}\n"
-        report += f"Success Rate: {(completed/total_lines*100):.1f}%\n\n"
+        report += f"Success Rate: {(completed/total_lines*100):.1f}%\n"
+        if self._keep_problem:
+            report += f"Some uncut recordings couldn't be kept: {self._keep_problem}\n"
+        elif self.keep_in and self.completed_segments:
+            report += f"Uncut recordings: {self.keep_in}\n"
+        report += "\n"
         
         report += "Recorded Lines:\n"
         for i, segment in enumerate(self.completed_segments):
@@ -500,9 +597,11 @@ class StudioRecorder:
             report += f"  Line {line.line_number}: {line.description[:50]}...\n"
             if not segment['checked']:
                 report += "    Stopped before this line was recognised. Its recording is kept: please listen to it.\n"
+            if segment['left_out'] >= 1:
+                report += f"    {segment['left_out']:.1f} seconds of hesitation, pauses or earlier attempts left out.\n"
             over = len(segment['audio']) - (line.time_out_ms - line.time_in_ms)
             if over > 0:
-                report += f"    {over / 1000:.1f} seconds too long for its gap. Nothing was cut.\n"
+                report += f"    {over / 1000:.1f} seconds too long for its gap. The line was kept whole.\n"
             
         return report
 

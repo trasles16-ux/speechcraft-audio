@@ -138,7 +138,7 @@ def test_redo_drops_the_bad_take_and_nothing_after_it(rec):
     # spoken: keep what follows the word
     hear(rec, voice(1, 0.2), quiet(0.6))
     rec._whisper_model.text = "The old oops the old man"
-    rec._whisper_model.words = [Obj(word=" oops", end=1.0)]
+    rec._whisper_model.words = [Obj(word=" oops", start=0, end=1.0)]
     rec._check_take()
     kept = np.concatenate(rec._take)
     assert np.isclose(kept, 0.2).sum() == RATE and not np.isclose(kept, 0.3).any()
@@ -207,6 +207,76 @@ def test_next_line_keeps_a_line_that_wasnt_recognised(rec):
     assert rec.said[-1][1] == 2
     saved = np.array(rec.completed_segments[0]["audio"].get_array_of_samples())
     assert np.count_nonzero(saved) == 2 * RATE
+
+
+def test_failed_attempts_dont_stop_a_line_from_being_recognised(rec):
+    hear(rec, voice(6), quiet(0.6))
+    rec._whisper_model.text = "The old man cl- the old man climbs the the old man climbs the stairs, one by one."
+    rec._check_take()
+    assert rec.said[-1][1] == 2 and rec.completed_segments[0]["checked"]
+
+
+def test_the_saved_line_is_cut_down_and_the_uncut_take_kept(rec, tmp_path):
+    rec.keep_in = str(tmp_path / "takes")
+    hear(rec, voice(1, 0.2), quiet(1.5), voice(3), quiet(0.6))
+    whole = "The old man climbs the stairs, one by one."
+    rec._whisper_model.text = whole
+    rec._whisper_model.words = [Obj(word=w, start=2.5 + i * 0.3, end=2.8 + i * 0.3) for i, w in enumerate(whole.split())]
+    rec._check_take()
+    [line] = rec.completed_segments
+    assert not line["ready"] and rec.said[-1][1] == 2       # the next line doesn't wait for it
+    assert rec._tidy_next() and not rec._tidy_next()
+    saved = np.array(line["audio"].get_array_of_samples()) / 32767
+    assert not np.isclose(saved, 0.2, atol=0.01).any()      # the sound before it
+    assert np.isclose(saved, 0.5, atol=0.01).sum() == 3 * RATE
+    assert line["ready"] and rec.said[-1] == ("(Line 1 is ready to play)", 2)
+    [kept] = (tmp_path / "takes").iterdir()
+    assert kept.name == "Line 0001 take 1.wav" and kept.stat().st_size > 6 * RATE * 2
+    report = rec.get_session_report()
+    assert "left out" in report and "Uncut recordings: " in report
+
+
+def test_cutting_that_fails_keeps_the_line(rec, tmp_path):
+    blocked = tmp_path / "file"
+    blocked.write_text("not a folder")
+    rec.keep_in = str(blocked)
+    finish_first_line(rec)
+    rec._to_tidy[0] = rec._to_tidy[0][:3] + (None,)
+    rec._whisper_model.text = RuntimeError("no memory")
+    assert rec._tidy_next()
+    [line] = rec.completed_segments
+    assert line["ready"] and np.count_nonzero(line["audio"].get_array_of_samples()) == 3 * RATE
+    assert "couldn't be kept" in rec.get_session_report()
+
+
+def test_a_line_redone_while_its_cut_waits_stays_gone(rec):
+    finish_first_line(rec)
+    rec.trigger_redo()
+    rec._tidy_next()
+    assert rec.completed_segments == [] and rec.said[-1] == ("REDO", 1)
+
+
+def test_the_rest_of_the_redo_word_isnt_heard_as_another_redo(rec):
+    hear(rec, voice(1), quiet(0.3), voice(0.6, 0.2), quiet(0.6))
+    rec._whisper_model.text = "The old, oops."
+    rec._whisper_model.words = [Obj(word="oops.", start=1.3, end=1.6)]      # it ends at 1.9
+    rec._check_take()
+    assert not np.concatenate(rec._take).any() and rec.said == [("REDO", 1)]
+    hear(rec, voice(1, 0.3), quiet(0.6))
+    rec._whisper_model.text = "Oops!"
+    rec._check_take()
+    assert rec.said == [("REDO", 1)]        # the reader isn't sent back again
+    hear(rec, voice(1, 0.3), quiet(0.6))
+    rec._whisper_model.text = "The old man, oops!"
+    rec._check_take()
+    assert rec.said == [("REDO", 1)] * 2
+
+
+def test_the_redo_words_are_hinted_at(rec):
+    rec.redo_trigger = "oops, redo"
+    assert rec._redo_hint().startswith("Oops! Redo! ")
+    rec.redo_trigger = ""
+    assert rec._redo_hint() is None
 
 
 def test_no_redo_word_or_one_in_the_script_never_restarts_a_line(rec):
