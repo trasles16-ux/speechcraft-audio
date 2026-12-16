@@ -27,6 +27,7 @@ scikit-learn
 matplotlib
 markdown
 python-docx
+openpyxl>=3.1  # Excel scripts (script_handler.py)
 requests
 urllib3
 pillow

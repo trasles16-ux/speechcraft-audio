@@ -1695,12 +1695,61 @@ class SpeechCraftFrame(TTSMenuMixin, wx.Frame):
             if fd.ShowModal() == wx.ID_OK:
                 path = fd.GetPath()
                 try:
-                    self.current_script = script_handler.ScriptUtils.load_script(path)
-                    self.SetStatusText(f"Loaded script: {os.path.basename(path)} ({len(self.current_script)} lines)")
-                    self.log_area.AppendText(f"Loaded script with {len(self.current_script)} lines.\n")
-                    wx.Bell()
+                    self._open_script_file(path)
                 except Exception as e:
                     wx.MessageBox(f"Error loading script: {e}", "Error", wx.ICON_ERROR)
+
+    def _open_script_file(self, path):
+        """Load a script, asking which sheet when a workbook has several.
+        A file with no usable lines leaves the current script as it was."""
+        notes = []
+        if script_handler.ScriptUtils.get_file_format(path) == 'excel':
+            sheets = script_handler.ScriptParser.read_excel(path)
+            usable = [s for s in sheets if s.lines]
+            sheet = usable[0] if usable else None
+            if len(usable) > 1:
+                opened = next((i for i, s in enumerate(usable) if s.active), 0)
+                with wx.SingleChoiceDialog(
+                    self, "This workbook has more than one script. Which sheet do you want?", "Choose a Sheet",
+                    [f"{s.name} ({len(s.lines)} lines)" for s in usable]
+                ) as dlg:
+                    dlg.SetSelection(opened)
+                    if dlg.ShowModal() != wx.ID_OK:
+                        return
+                    sheet = usable[dlg.GetSelection()]
+            lines = sheet.lines if sheet else []
+            if sheet:
+                notes.append(f"Sheet: {sheet.name}.")
+                if sheet.frame_rate:
+                    notes.append(f"Its times end in frames, read as {sheet.frame_rate} frames a second.")
+            skipped = sheet.skipped if sheet else [f"{s.name}, {row}" for s in sheets for row in s.skipped]
+        else:
+            lines, skipped = script_handler.ScriptUtils.load_script(path), []
+
+        if not lines:
+            reason = f"\n\n{skipped[0]}" if skipped else ""
+            self.log_area.AppendText(f"No script lines found in {os.path.basename(path)}.\n")
+            wx.MessageBox(
+                f"No script lines could be read from {os.path.basename(path)}.{reason}\n\n"
+                "SpeechCraft looks for three columns: the start time, the end time and the description. "
+                "Times can look like 00:01:05.500 or, with frames, 00:01:05:12.",
+                "Script Not Loaded", wx.ICON_WARNING
+            )
+            return
+
+        self.current_script = lines
+        if skipped:
+            notes.append(f"{len(skipped)} rows were left out:\n" + "\n".join(skipped[:20]))
+            if len(skipped) > 20:
+                notes.append(f"and {len(skipped) - 20} more.")
+        self.SetStatusText(f"Loaded script: {os.path.basename(path)} ({len(lines)} lines)")
+        self.log_area.AppendText(f"Loaded script with {len(lines)} lines.\n" + "".join(n + "\n" for n in notes))
+        wx.Bell()
+        if skipped:
+            wx.MessageBox(
+                f"Loaded {len(lines)} lines, but {len(skipped)} rows were left out. The log lists them.",
+                "Some Rows Left Out", wx.ICON_WARNING
+            )
 
     def _get_current_segment(self):
         """Return the currently active AudioSegment (from focused track or first track).
