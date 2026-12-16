@@ -54,6 +54,7 @@ hiddenimports = [
     'audio_effects',
     'line_placer',
     'script_handler',
+    'openpyxl',  # imported only when an Excel script is opened
     'word_alignment',
     'audio_recorder',
     'studio_recorder',

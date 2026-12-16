@@ -12,6 +12,12 @@ All notable changes to SpeechCraft Audio are documented here. The format follows
 - **Studio Recording records at 48 kHz** instead of 16 kHz, which cut off everything above 8 kHz and sounded dull. A microphone that can't do 48 kHz is recorded at its own rate, and the session report gives the rate used. Speech recognition gets a separate 16 kHz copy.
 
 ### Fixed
+- **Excel scripts with video timecodes loaded as "0 lines".** Times that end in frames (`00:00:05:25`) are understood, with the frame rate worked out from the script. Headings may be on any of the first 20 rows, and a sheet without headings works too.
+- A workbook with several scripts asks which sheet to use.
+- A script that can't be read says so, and why, instead of loading nothing. Rows that had to be left out are listed in the log.
+- **Subtitle (`.srt`) scripts couldn't be opened at all.**
+- **A project couldn't be saved once a script was loaded**, and a script is now usable again when the project is reopened.
+- The installer now includes what's needed to read Excel scripts.
 - **Studio Recording lost the audio it recorded.** The recorder emptied its sound every second, before anything was saved, and compared each second on its own with the whole script line, so a finished line was saved silent and a longer line was never recognised. Each line is now one continuous take, kept until it's saved, and checked as a whole at every pause.
   - Stopping part-way through a line keeps that recording, and the session report says which line to listen to.
   - A line that's longer than its gap is no longer cut off. The report says by how much it's too long.

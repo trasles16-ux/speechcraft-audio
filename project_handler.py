@@ -1,10 +1,12 @@
 import os
+from dataclasses import asdict
 import json
 import zipfile
 import shutil
 import tempfile
 from pathlib import Path
 from pydub import AudioSegment
+import script_handler
 import audio_tracks
 
 class ProjectHandler:
@@ -39,7 +41,7 @@ class ProjectHandler:
                     "version": "1.0",
                     "transcript": transcript,
                     "alignment": alignment, # Assuming alignment is serializable (list of dicts)
-                    "script": script, # List of strings
+                    "script": [asdict(line) for line in script] if script else None,
                     "tracks": []
                 }
                 
@@ -145,7 +147,7 @@ class ProjectHandler:
                 return True, {
                     "transcript": metadata.get("transcript", ""),
                     "alignment": metadata.get("alignment", None),
-                    "script": metadata.get("script", None)
+                    "script": [script_handler.ScriptLine(**line) for line in metadata.get("script") or []] or None
                 }
 
         except Exception as e:
