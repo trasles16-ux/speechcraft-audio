@@ -59,6 +59,7 @@ hiddenimports = [
     'audio_recorder',
     'studio_recorder',
     'reading_line',
+    'take_tidy',
     'accessibility_scan',
     'network_monitor',
     'custom_asio',

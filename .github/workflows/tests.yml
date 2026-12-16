@@ -44,4 +44,4 @@ jobs:
           pip install pytest
       - name: Run smoke tests
         run: |
-          python -m pytest tests/test_dialog_smoke.py tests/test_monitor_pairing.py tests/test_studio_recorder.py tests/test_script_loading.py tests/test_reading_line.py -v
+          python -m pytest tests/test_dialog_smoke.py tests/test_monitor_pairing.py tests/test_studio_recorder.py tests/test_script_loading.py tests/test_reading_line.py tests/test_take_tidy.py -v

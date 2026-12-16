@@ -9,6 +9,9 @@ All notable changes to SpeechCraft Audio are documented here. The format follows
 - **Redo brings back the line just finished**, if the next one hasn't been started. Before, it only restarted the line on show. "redo" is now a redo word as well as "oops", and you can list your own.
 - **Next Line (Ctrl+N)** keeps a line as it is and goes on, for when speech recognition doesn't recognise it. Signal Redo has a key too: Ctrl+R.
 
+- **Studio Recording cuts each line down to your last reading of it.** Hesitation, breaths, key presses and failed attempts before the line go, even when the redo word wasn't heard, and a pause of more than a second inside the line becomes 0.6 seconds. It listens again to check that the whole line is still there; if not, nothing is cut from the start. This happens while you read the next line.
+- **The uncut recordings are kept** in `Documents\SpeechCraft Studio Takes`, in a folder for each session. The session report gives the folder, and says how much was left out of each line.
+
 ### Removed
 - `braille_support.py`. Its way of sending text to a Braille display failed every time, while reporting that a display was connected.
 
@@ -20,6 +23,8 @@ All notable changes to SpeechCraft Audio are documented here. The format follows
 - **Studio Recording records at 48 kHz** instead of 16 kHz, which cut off everything above 8 kHz and sounded dull. A microphone that can't do 48 kHz is recorded at its own rate, and the session report gives the rate used. Speech recognition gets a separate 16 kHz copy.
 
 ### Fixed
+- **"Oops" and the other redo words are recognised more often.** The speech recognition tends to leave such words out; it's now given an example.
+- A line with a few failed attempts before it is recognised as finished, instead of waiting for Next Line.
 - **Excel scripts with video timecodes loaded as "0 lines".** Times that end in frames (`00:00:05:25`) are understood, with the frame rate worked out from the script. Headings may be on any of the first 20 rows, and a sheet without headings works too.
 - A workbook with several scripts asks which sheet to use.
 - A script that can't be read says so, and why, instead of loading nothing. Rows that had to be left out are listed in the log.
