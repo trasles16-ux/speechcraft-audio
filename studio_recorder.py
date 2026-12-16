@@ -503,13 +503,17 @@ class StudioRecorder:
         text, words = self._hear(samples, self._redo_hint())
         line = self.get_current_line()
         script = f" {plain(line.description)} " if line else ""
-        heard = f" {plain(text)} "
+        heard = f" {plain(text)} "      # "re-do" is one word here ...
+        apart = f" {plain(text.replace('-', ' '))} "    # ... and "T-L-A-oops" several
+        if not any(f" {word} " in heard for word in map(plain, self.redo_trigger.split(",")) if word):
+            heard = apart
         said = [word for word in map(plain, self.redo_trigger.split(","))
                 if word and f" {word} " in heard and f" {word} " not in script]   # not one in the line itself
         if not said:
             return text, None, "", words
         last_words = {word.split()[-1] for word in said}
-        ends = [end for word, _, end in words if plain(word) in last_words]
+        ends = [end for word, _, end in words
+                if last_words & {plain(word), plain(word.replace("-", " ")).split(" ")[-1]}]
         end = self._after_the_word(samples, ends[-1]) if ends else len(samples)
         return text, end, heard[:min(heard.index(f" {word} ") for word in said)], words
     
