@@ -9,6 +9,12 @@ All notable changes to SpeechCraft Audio are documented here. The format follows
 - The studio recorder no longer opens a second, unprotected connection of its own on the same port. It did so in every session, even without a monitor.
 
 ### Fixed
+- **Studio Recording lost the audio it recorded.** The recorder emptied its sound every second, before anything was saved, and compared each second on its own with the whole script line, so a finished line was saved silent and a longer line was never recognised. Each line is now one continuous take, kept until it's saved, and checked as a whole at every pause.
+  - Stopping part-way through a line keeps that recording, and the session report says which line to listen to.
+  - A line that's longer than its gap is no longer cut off. The report says by how much it's too long.
+  - After a redo, the next attempt is no longer partly thrown away. Saying the redo word keeps what's said straight after it.
+  - A microphone that can't be opened is reported at once, instead of a session that records nothing. If speech recognition fails, the window says so and the recording is kept.
+  - Cancelling the window lets go of the microphone. Recordings are no longer left behind in the Temp folder.
 - **The voice actor monitor never received an update.** The studio window crashed on a text box that doesn't exist before it sent anything on; the live transcription and second monitor had the same problem. The first line is now sent as soon as recording starts, and the monitor shows the line to read next rather than the one just finished.
 - **Finishing a studio session crashed**, because the session report was defined where nothing could reach it.
 - Closing the Studio Recording window now closes the voice actor's connection and second-monitor window. Both used to stay open until SpeechCraft was closed.
