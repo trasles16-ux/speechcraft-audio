@@ -8,6 +8,9 @@ All notable changes to SpeechCraft Audio are documented here. The format follows
 - **The voice actor monitor needs a pairing code.** The director's computer used to send the script and the live transcription to any computer on the same network that connected. Choosing "Network monitor" now shows a six-digit code, new each time, next to the address; both stay readable in the Studio Recording window. Nothing is sent until the voice actor's program has proved it knows the code. The code itself never crosses the network, and five wrong codes from one computer mean a minute's wait. The updates aren't encrypted, so use a network you trust for a confidential script. **Voice actors need the new `voice_actor_client.py`.**
 - The studio recorder no longer opens a second, unprotected connection of its own on the same port. It did so in every session, even without a monitor.
 
+### Changed
+- **Studio Recording records at 48 kHz** instead of 16 kHz, which cut off everything above 8 kHz and sounded dull. A microphone that can't do 48 kHz is recorded at its own rate, and the session report gives the rate used. Speech recognition gets a separate 16 kHz copy.
+
 ### Fixed
 - **Studio Recording lost the audio it recorded.** The recorder emptied its sound every second, before anything was saved, and compared each second on its own with the whole script line, so a finished line was saved silent and a longer line was never recognised. Each line is now one continuous take, kept until it's saved, and checked as a whole at every pause.
   - Stopping part-way through a line keeps that recording, and the session report says which line to listen to.
