@@ -56,7 +56,7 @@ def test_the_studio_window_follows_the_recording(wx_app, later):
         dlg.line_to_read.SetInsertionPoint(12)
         dlg._update_ui(progress, "he holds", LINES[0])               # heard part of it
         assert shown().startswith("Redo 1:") and dlg.line_to_read.GetInsertionPoint() == 12
-        dlg._update_ui(progress, "(Line 2 saved)", None)
+        dlg._update_ui(dict(progress, completed_lines=2), "(Line 2 saved)", None)
         assert shown() == reading_line.ALL_DONE
     finally:
         dlg.Destroy()

@@ -18,6 +18,10 @@ in it. Stopping saves an unfinished take too, and the report says so.
 
 Once the next line is on show, the saved take is cut down to the line itself
 (take_tidy.py). With ``keep_in`` the uncut take goes into that folder first.
+
+With ``work`` (studio_work.py) every finished line is also written to disk, and
+the lines from earlier sessions are there from the start: a script can be
+recorded in parts, and a line can be recorded again later.
 """
 
 import os
@@ -61,6 +65,9 @@ class StudioRecorder:
         whisper_model: "tiny", "base", "small" (default: "small" — best for SA accents)
         device: "cpu" or "cuda" (auto-detected)
         keep_in: Folder for the uncut takes, made when needed (default: not kept)
+        work: The StudioWork to carry on with, or a new one (default: nothing is written)
+        start_at: Index of the line to start with
+        skip_recorded: After a line, go to the next one that isn't recorded yet
     """
     
     def __init__(
@@ -70,7 +77,10 @@ class StudioRecorder:
         progress_callback=None,
         whisper_model="small",
         device=None,
-        keep_in=None
+        keep_in=None,
+        work=None,
+        start_at=0,
+        skip_recorded=True
     ):
         self.script_lines = script_lines or []
         self.redo_trigger = redo_trigger.lower()
@@ -78,14 +88,22 @@ class StudioRecorder:
         
         # Recording state
         self.recording = False
-        self.current_line_index = 0
+        self.start_at = start_at
+        self.skip_recorded = skip_recorded
+        self.current_line_index = start_at
         
         # Audio settings
         self.sample_rate = RECORD_RATE  # or the microphone's own, see _open_stream
         self.channels = 1
         
-        # Recorded lines
+        # Recorded lines, at most one for each script line. Those from earlier
+        # sessions come first, and the one just finished is last.
+        self.work = work
         self.completed_segments = []
+        self.audio_version = 0  # changes whenever the finished lines do
+        self._work_changed = False
+        self._work_problem = ""
+        self._kept_old = []     # lines whose unfinished new take wasn't used
         
         # The current line's take. The lock covers these, the line index and
         # completed_segments: the microphone, the worker and the window all
@@ -142,8 +160,9 @@ class StudioRecorder:
         if self.recording or not self.script_lines:
             return False
             
-        self.current_line_index = 0
-        self.completed_segments = []
+        self.current_line_index = self.start_at
+        self.completed_segments = self.work.load() if self.work else []
+        self._kept_old = []
         self._to_tidy = []
         self._can_go_back = False
         self._new_take([])
@@ -177,7 +196,8 @@ class StudioRecorder:
         self._save_unfinished_take()
         while self._tidy_next():
             pass
-        return self.get_final_audio()
+        self._save_work()
+        return None if self.cancelled else self.get_final_audio()
     
     def _open_stream(self, input_device_id, rate):
         self.sample_rate = rate
@@ -252,7 +272,12 @@ class StudioRecorder:
         """Before a redo: return to the line just finished, unless the next
         one has been started. Only once for each finished line. Lock held."""
         if self._can_go_back and not started and self.completed_segments:
-            self.current_line_index = self.completed_segments.pop()['line_index']
+            finished = self.completed_segments.pop()
+            self.current_line_index = finished['line_index']
+            if finished['before']:      # the earlier recording counts until then
+                self.completed_segments.insert(0, finished['before'])
+            self.audio_version += 1
+            self._work_changed = True
         self._can_go_back = False
     
     def get_current_line(self):
@@ -270,7 +295,7 @@ class StudioRecorder:
         return {
             'total_lines': total_lines,
             'completed_lines': completed,
-            'ready_lines': sum(1 for seg in self.completed_segments if seg['ready']),
+            'audio_version': self.audio_version,
             'current_line': current + 1,
             'progress_percent': (completed / total_lines * 100) if total_lines > 0 else 0
         }
@@ -323,16 +348,38 @@ class StudioRecorder:
             'checked': checked,
             'ready': False,     # not cut down to the line yet
             'left_out': 0.0,    # seconds
+            'before': self._recorded(self.current_line_index),  # what it replaces
         }
+        self.completed_segments = [seg for seg in self.completed_segments if seg is not segment['before']]
         self.completed_segments.append(segment)
         self._to_tidy.append((segment, line.line_number, whole, words))
-        self.current_line_index += 1
+        self.current_line_index = self._line_after(self.current_line_index)
+    
+    def _recorded(self, index):
+        """The recording of this line, or None. Lock held."""
+        return next((seg for seg in self.completed_segments if seg['line_index'] == index), None)
+    
+    def _line_after(self, index):
+        """The line to read next. Past the end it goes back to what was left
+        out, unless the reader goes through all lines. Lock held."""
+        if not self.skip_recorded:
+            return index + 1
+        done = {seg['line_index'] for seg in self.completed_segments if seg['checked']}
+        total = len(self.script_lines)
+        return next((i for i in (*range(index + 1, total), *range(index)) if i not in done), total)
     
     def _save_unfinished_take(self):
         """On stop: keep what was said for a line that wasn't recognised yet."""
         with self._lock:
-            if self.get_current_line() and (self._last_text or self._has_speech()):
-                self._save(np.concatenate(self._take), checked=self._matched)
+            line = self.get_current_line()
+            if line and (self._last_text or self._has_speech()):
+                old = self._recorded(self.current_line_index)
+                if old and old['checked'] and not self._matched:
+                    # Part of a line never replaces a good recording of it.
+                    self._kept_old.append(line.line_number)
+                    self._to_tidy.append((None, line.line_number, np.concatenate(self._take), None))
+                else:
+                    self._save(np.concatenate(self._take), checked=self._matched)
             self._new_take([])
     
     def _tidy_next(self):
@@ -342,11 +389,11 @@ class StudioRecorder:
                 return False
             segment, number, samples, words = self._to_tidy.pop(0)
         self._keep_untouched(number, samples)
-        if segment is None or self.cancelled:
+        if segment is None or (self.cancelled and not segment['checked']):
             return True
         audio = None
         try:
-            if self._whisper_model is not None:
+            if self._whisper_model is not None and not self.cancelled:
                 audio = self._as_audio(tidy(samples, self.sample_rate, segment['script_line'].description,
                                             self._listen, words))
         except Exception as e:
@@ -357,9 +404,31 @@ class StudioRecorder:
                 segment['audio'] = audio
             segment['ready'] = True
             wanted = any(segment is kept for kept in self.completed_segments)
+            self.audio_version += 1
+        if wanted and self.work:
+            try:
+                self.work.keep(segment)
+            except Exception as e:
+                self._work_problem = str(e)
+                print(f"Saving line {number}: {e}")
+            self._work_changed = True
+            self._save_work()
         if wanted and self.recording:
             self._report(f"(Line {number} is ready to play)")
         return True
+    
+    def _save_work(self):
+        """Write down which lines are recorded, if that has changed."""
+        if not self.work or not self._work_changed:
+            return
+        with self._lock:
+            self._work_changed = False
+            segments = list(self.completed_segments)
+        try:
+            self.work.save(segments)
+        except Exception as e:
+            self._work_problem = str(e)
+            print(f"Saving the recording: {e}")
     
     def _keep_untouched(self, number, samples):
         """The take as it was recorded, in case a cut is wrong."""
@@ -385,6 +454,7 @@ class StudioRecorder:
             try:
                 self._check_take()
                 self._tidy_next()
+                self._save_work()
             except Exception as e:
                 # The sound is kept, and saved when the session stops.
                 print(f"Transcription worker error: {e}")
@@ -560,12 +630,19 @@ class StudioRecorder:
             max(seg['script_line'].time_out_ms, seg['script_line'].time_in_ms + len(seg['audio']))
             for seg in saved
         )
-        output_audio = AudioSegment.silent(duration=total_duration_ms, frame_rate=self.sample_rate)
-
+        # All in one go: pydub's overlay copies the whole film for every line.
+        rate = self.sample_rate
+        whole = np.zeros(int(total_duration_ms * rate / 1000) + rate // 100, dtype=np.int16)
         for segment in saved:
-            output_audio = output_audio.overlay(segment['audio'], position=segment['script_line'].time_in_ms)
+            audio = segment['audio']
+            if audio.frame_rate != rate:        # recorded with another microphone
+                audio = audio.set_frame_rate(rate)
+            line = np.array(audio.get_array_of_samples(), dtype=np.int32)
+            at = int(segment['script_line'].time_in_ms * rate / 1000)
+            place = whole[at:at + len(line)]
+            place[:] = np.clip(line[:len(place)] + place, -32768, 32767)
 
-        return output_audio
+        return AudioSegment(whole.tobytes(), frame_rate=rate, sample_width=2, channels=1)
 
     def get_final_audio(self):
         """Get the final compiled audio with proper timing.
@@ -586,6 +663,10 @@ class StudioRecorder:
         report += f"Recorded at: {self.sample_rate / 1000:g} kHz\n"
         report += f"Total Lines: {total_lines}\n"
         report += f"Completed Lines: {completed}\n"
+        new = sorted((seg for seg in self.completed_segments if not seg.get('earlier')),
+                     key=lambda seg: seg['line_index'])
+        if len(new) < len(self.completed_segments):
+            report += f"Recorded in this session: {len(new)}\n"
         if unchecked:
             report += f"Kept but not recognised: {unchecked}\n"
         report += f"Success Rate: {(completed/total_lines*100):.1f}%\n"
@@ -593,10 +674,17 @@ class StudioRecorder:
             report += f"Some uncut recordings couldn't be kept: {self._keep_problem}\n"
         elif self.keep_in and self.completed_segments:
             report += f"Uncut recordings: {self.keep_in}\n"
+        if self._work_problem:
+            report += ("Some lines couldn't be saved for carrying on later, so save your project now: "
+                       f"{self._work_problem}\n")
+        elif self.work and completed < total_lines:
+            report += "Choose Studio Recording again to carry on with the other lines.\n"
+        for number in self._kept_old:
+            report += f"Line {number}: you stopped part-way, so its earlier recording was kept.\n"
         report += "\n"
         
         report += "Recorded Lines:\n"
-        for i, segment in enumerate(self.completed_segments):
+        for segment in new:
             line = segment['script_line']
             report += f"  Line {line.line_number}: {line.description[:50]}...\n"
             if not segment['checked']:

@@ -6,6 +6,7 @@ import wx
 import os
 import sys
 import threading
+import time
 import webbrowser  # Used for Help menu
 from pydub import AudioSegment  # pydub is small + cheap, used by setup_ffmpeg
 import audio_tracks  # Needed by SpeechCraftFrame (small, fast)
@@ -270,6 +271,7 @@ class SpeechCraftFrame(TTSMenuMixin, wx.Frame):
 
         # --- AUDIO ENGINE ---
         self.audio_loaded = False
+        self._studio_audio = None  # what Studio Recording last put in the editor
         self.stream = None # For sounddevice
         self.current_samples_float = None
         self.current_samples_int16 = None
@@ -1135,6 +1137,19 @@ class SpeechCraftFrame(TTSMenuMixin, wx.Frame):
                 "Script Required", wx.ICON_WARNING
             )
             return
+
+        tracks = self.track_manager.tracks
+        if any(t.audio_segment and t.audio_segment is not self._studio_audio for t in tracks):
+            if wx.MessageBox(
+                "Studio Recording replaces the tracks that are in the editor now.\n\n"
+                "If you want to keep them, choose No and save your project first. Go on?",
+                "Replace the Tracks?", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING
+            ) != wx.YES:
+                return
+
+        work = self._work_to_carry_on()
+        if work is False:
+            return
             
         # Ask about second monitor
         monitor_choice = wx.MessageBox(
@@ -1152,24 +1167,60 @@ class SpeechCraftFrame(TTSMenuMixin, wx.Frame):
         dlg = StudioRecordingDialog(self, self.current_script, 
                                    input_device_id=getattr(self, 'input_device_id', None),
                                    use_second_monitor=use_second_monitor,
-                                   use_network_monitor=use_network_monitor)
+                                   use_network_monitor=use_network_monitor,
+                                   work=work)
         
         if dlg.ShowModal() == wx.ID_OK:
             # Get the recorded audio
             final_audio = dlg.get_final_audio()
             if final_audio:
-                # Replace the progressive audio with the final assembled audio
-                self.load_audio_from_segment(final_audio, name="Studio Recording")
-
-                # Show session report
+                # The report comes first: it says where the lines are kept
                 report = dlg.get_session_report()
                 self.log_area.AppendText("\n--- Studio Recording Report ---\n" + report + "\n")
 
-                self.SetStatusText("Studio recording completed successfully.")
+                # Replace the progressive audio with the final assembled audio
+                try:
+                    with wx.BusyCursor():
+                        self.load_audio_from_segment(final_audio, name="Studio Recording", studio=True)
+                    self.SetStatusText("Studio recording completed successfully.")
+                except Exception as e:      # a whole film takes a lot of memory
+                    wx.MessageBox(
+                        f"The recording couldn't be opened in the editor: {str(e) or type(e).__name__}\n\n"
+                        f"Your finished lines are safe in this folder:\n{dlg.work.folder}",
+                        "Not Opened in the Editor", wx.ICON_ERROR)
             else:
-                self.SetStatusText("Studio recording was cancelled or failed.")
+                self.SetStatusText("Nothing was recorded.")
+        elif dlg.recording:
+            self.SetStatusText("Studio Recording closed. Finished lines are kept: "
+                               "choose Studio Recording again to carry on.")
                 
         dlg.Destroy()
+
+    def _work_to_carry_on(self):
+        """The earlier recording of this script, None to begin a new one, or
+        False when the user changed their mind."""
+        import studio_work
+        work = studio_work.StudioWork.find(self.current_script)
+        if work is None:
+            return None
+        total, done = len(self.current_script), len(work.finished())
+        day = time.strftime("%d %B %Y", time.localtime(work.when)).lstrip("0")
+        message = (f"You have recorded {'all' if done == total else f'{done} of the'} {total} lines "
+                   f"in this script, last on {day}.")
+        if work.lost:
+            message += (f" Another {work.lost} recorded {'line is' if work.lost == 1 else 'lines are'} "
+                        "no longer in the script, or their words have changed.")
+        if done < total:
+            message += f"\n\nCarry on at line {self.current_script[work.first_to_record()].line_number}?"
+        else:
+            message += "\n\nCarry On lets you record lines again."
+        message += " You can choose another line in the next window."
+        message += "\n\nStart Again begins a new recording. The earlier one stays in its folder."
+        with wx.MessageDialog(self, message, "Carry On Recording?",
+                              wx.YES_NO | wx.CANCEL | wx.ICON_QUESTION) as ask:
+            ask.SetYesNoCancelLabels("Carry On", "Start Again", "Cancel")
+            answer = ask.ShowModal()
+        return {wx.ID_YES: work, wx.ID_NO: None}.get(answer, False)
 
     def on_text_changed(self, event):
         """Handle text changes for destructive editing"""
@@ -1381,12 +1432,12 @@ class SpeechCraftFrame(TTSMenuMixin, wx.Frame):
 
         self.load_audio_from_segment(seg, name=os.path.basename(path))
 
-    def load_audio_from_segment(self, audio_segment, name="Studio Recording"):
+    def load_audio_from_segment(self, audio_segment, name="Studio Recording", studio=False):
         """Load an AudioSegment directly, replacing all existing tracks.
 
-        Used by the studio recorder for progressive audio — after each line
-        completes, the director can hear the recording building up in real
-        time with all completed lines placed at their correct time positions.
+        Used by the studio recorder (``studio=True``): the director can hear
+        the recording building up, with all finished lines at their correct
+        time positions.
         """
         # Stop any current playback
         try:
@@ -1399,6 +1450,7 @@ class SpeechCraftFrame(TTSMenuMixin, wx.Frame):
         self.active_track_index = -1
 
         # Add the segment as the single track
+        self._studio_audio = audio_segment if studio else None  # to notice a later change to it
         self.on_add_track(name=name, audio=audio_segment)
 
     def on_save_transcript(self, event):

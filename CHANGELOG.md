@@ -12,6 +12,10 @@ All notable changes to SpeechCraft Audio are documented here. The format follows
 - **Studio Recording cuts each line down to your last reading of it.** Hesitation, breaths, key presses and failed attempts before the line go, even when the redo word wasn't heard, and a pause of more than a second inside the line becomes 0.6 seconds. It listens again to check that the whole line is still there; if not, nothing is cut from the start. This happens while you read the next line.
 - **The uncut recordings are kept** in `Documents\SpeechCraft Studio Takes`, in a folder for each session. The session report gives the folder, and says how much was left out of each line.
 
+- **Studio Recording carries on where you stopped.** Every finished line is saved as you go, so closing SpeechCraft, pressing Cancel or a crash doesn't lose it. Open the same script again and Studio Recording offers to carry on at the first line that isn't recorded yet, or to start again in a new folder. It still works when lines were added to the script; a line whose words changed is recorded again.
+- **Start at any line**, also to record one again later. The old recording stays until the new one is finished. After each line it skips lines that are already recorded, which can be switched off.
+- Studio Recording asks first when it would replace other tracks in the editor, or changes you made to the last recording.
+
 ### Removed
 - `braille_support.py`. Its way of sending text to a Braille display failed every time, while reporting that a display was connected.
 
@@ -23,6 +27,7 @@ All notable changes to SpeechCraft Audio are documented here. The format follows
 - **Studio Recording records at 48 kHz** instead of 16 kHz, which cut off everything above 8 kHz and sounded dull. A microphone that can't do 48 kHz is recorded at its own rate, and the session report gives the rate used. Speech recognition gets a separate 16 kHz copy.
 
 ### Fixed
+- **Studio Recording froze after each line of a long script**, for about a minute per line by line 100. The recording so far now goes to the editor when you press Play or finish, instead of after every line, and is put together in one go.
 - **"Oops" and the other redo words are recognised more often.** The speech recognition tends to leave such words out; it's now given an example. One that gets written onto the end of spelled-out letters ("T-L-A-Oops") counts too.
 - A line with a few failed attempts before it is recognised as finished, instead of waiting for Next Line.
 - **Excel scripts with video timecodes loaded as "0 lines".** Times that end in frames (`00:00:05:25`) are understood, with the frame rate worked out from the script. Headings may be on any of the first 20 rows, and a sheet without headings works too.
