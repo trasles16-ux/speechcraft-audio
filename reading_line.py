@@ -25,9 +25,10 @@ def end_text(missing: int) -> str:
     return f"End of the script, {missing} {'line' if missing == 1 else 'lines'} not recorded. Press Stop and Finish."
 
 
-def line_text(number, text: str, redo: bool = False) -> str:
-    """One unbroken line, short at the front to leave cells for the script."""
-    return f"{'Redo ' if redo else ''}{number}: {' '.join(str(text).split())}"
+def line_text(number, text: str, redo: bool = False, note: str = "") -> str:
+    """One unbroken line, short at the front to leave cells for the script.
+    ``note`` is about the line just finished."""
+    return f"{note + '. ' if note else ''}{'Redo ' if redo else ''}{number}: {' '.join(str(text).split())}"
 
 
 def show(box: wx.TextCtrl, text: str, again: bool = False) -> None:

@@ -34,7 +34,8 @@ from pydub import AudioSegment
 # Faster Whisper — downloaded once, cached locally
 from faster_whisper import WhisperModel
 
-from take_tidy import last_attempt, loudness, plain, tidy
+import line_fit
+from take_tidy import last_attempt, line_length, loudness, plain, tidy
 
 
 RECORD_RATE = 48000  # what's saved: the usual rate for video and broadcast
@@ -68,6 +69,7 @@ class StudioRecorder:
         work: The StudioWork to carry on with, or a new one (default: nothing is written)
         start_at: Index of the line to start with
         skip_recorded: After a line, go to the next one that isn't recorded yet
+        speed_up: Make lines that are a little too long for their gap fit (line_fit.py)
     """
     
     def __init__(
@@ -80,7 +82,8 @@ class StudioRecorder:
         keep_in=None,
         work=None,
         start_at=0,
-        skip_recorded=True
+        skip_recorded=True,
+        speed_up=False
     ):
         self.script_lines = script_lines or []
         self.redo_trigger = redo_trigger.lower()
@@ -90,6 +93,8 @@ class StudioRecorder:
         self.recording = False
         self.start_at = start_at
         self.skip_recorded = skip_recorded
+        self.speed_up = speed_up
+        self._note = ""     # the line just finished doesn't fit: shown before the next one
         self.current_line_index = start_at
         
         # Audio settings
@@ -103,6 +108,7 @@ class StudioRecorder:
         self.audio_version = 0  # changes whenever the finished lines do
         self._work_changed = False
         self._work_problem = ""
+        self._speed_problem = ""
         self._kept_old = []     # lines whose unfinished new take wasn't used
         
         # The current line's take. The lock covers these, the line index and
@@ -163,6 +169,7 @@ class StudioRecorder:
         self.current_line_index = self.start_at
         self.completed_segments = self.work.load() if self.work else []
         self._kept_old = []
+        self._note = ""
         self._to_tidy = []
         self._can_go_back = False
         self._new_take([])
@@ -279,6 +286,7 @@ class StudioRecorder:
             self.audio_version += 1
             self._work_changed = True
         self._can_go_back = False
+        self._note = ""
     
     def get_current_line(self):
         """Get the current script line being recorded."""
@@ -296,6 +304,7 @@ class StudioRecorder:
             'total_lines': total_lines,
             'completed_lines': completed,
             'audio_version': self.audio_version,
+            'note': self._note,
             'current_line': current + 1,
             'progress_percent': (completed / total_lines * 100) if total_lines > 0 else 0
         }
@@ -341,6 +350,9 @@ class StudioRecorder:
             last = (where[-1] + 1) * size + int(self.sample_rate * 0.25)
             samples = samples[first:last]
         line = self.script_lines[self.current_line_index]
+        # Said now, while going back to it is easy. The cut gives the real length.
+        length = line_length(whole, self.sample_rate, line.description, words or self._words)
+        self._note = line_fit.short(line.line_number, self._trouble(length, self.current_line_index))
         segment = {
             'line_index': self.current_line_index,
             'script_line': line,
@@ -354,6 +366,26 @@ class StudioRecorder:
         self.completed_segments.append(segment)
         self._to_tidy.append((segment, line.line_number, whole, words))
         self.current_line_index = self._line_after(self.current_line_index)
+    
+    def _trouble(self, length, index):
+        return line_fit.problem(length, self.script_lines, index, self.speed_up)
+    
+    def _fitted(self, segment):
+        """The line as it goes into the film: speeded up when that's wanted
+        and makes it fit. The recording itself stays as it is."""
+        audio = segment['audio']
+        factor = line_fit.speed(line_fit.seconds(audio), self.script_lines, segment['line_index']) \
+            if self.speed_up else 1
+        if factor == 1:
+            return audio
+        if segment.get('fast_from') is not audio:
+            try:
+                segment['fast'], segment['fast_from'] = line_fit.faster(audio, factor), audio
+            except Exception as e:
+                self._speed_problem = str(e) or type(e).__name__
+                print(f"Speeding up line {segment['script_line'].line_number}: {e}")
+                return audio
+        return segment['fast']
     
     def _recorded(self, index):
         """The recording of this line, or None. Lock held."""
@@ -405,6 +437,8 @@ class StudioRecorder:
             segment['ready'] = True
             wanted = any(segment is kept for kept in self.completed_segments)
             self.audio_version += 1
+        if wanted and not self.cancelled:
+            self._fitted(segment)       # now, rather than when Play is pressed
         if wanted and self.work:
             try:
                 self.work.keep(segment)
@@ -414,7 +448,9 @@ class StudioRecorder:
             self._work_changed = True
             self._save_work()
         if wanted and self.recording:
-            self._report(f"(Line {number} is ready to play)")
+            trouble = self._trouble(line_fit.seconds(segment['audio']), segment['line_index'])
+            self._report(f"(Line {number} is ready to play)" +
+                         (f" It's {line_fit.sentence(trouble)}." if trouble else ""))
         return True
     
     def _save_work(self):
@@ -626,19 +662,16 @@ class StudioRecorder:
             return None
 
         # A line that's longer than its gap is kept whole: the report names it.
-        total_duration_ms = max(
-            max(seg['script_line'].time_out_ms, seg['script_line'].time_in_ms + len(seg['audio']))
-            for seg in saved
-        )
+        fitted = [(seg['script_line'], self._fitted(seg)) for seg in saved]
+        total_duration_ms = max(max(line.time_out_ms, line.time_in_ms + len(audio)) for line, audio in fitted)
         # All in one go: pydub's overlay copies the whole film for every line.
         rate = self.sample_rate
         whole = np.zeros(int(total_duration_ms * rate / 1000) + rate // 100, dtype=np.int16)
-        for segment in saved:
-            audio = segment['audio']
+        for script_line, audio in fitted:
             if audio.frame_rate != rate:        # recorded with another microphone
                 audio = audio.set_frame_rate(rate)
             line = np.array(audio.get_array_of_samples(), dtype=np.int32)
-            at = int(segment['script_line'].time_in_ms * rate / 1000)
+            at = int(script_line.time_in_ms * rate / 1000)
             place = whole[at:at + len(line)]
             place[:] = np.clip(line[:len(place)] + place, -32768, 32767)
 
@@ -681,6 +714,16 @@ class StudioRecorder:
             report += "Choose Studio Recording again to carry on with the other lines.\n"
         for number in self._kept_old:
             report += f"Line {number}: you stopped part-way, so its earlier recording was kept.\n"
+        troubles = {seg['line_index']: self._trouble(line_fit.seconds(seg['audio']), seg['line_index'])
+                    for seg in self.completed_segments}
+        long = [str(self.script_lines[i].line_number) for i in sorted(troubles) if troubles[i]]
+        if long:
+            report += f"Too long for their gap: {len(long)} ({'line' if len(long) == 1 else 'lines'} {', '.join(long)})\n"
+        fast = [seg for seg in self.completed_segments if self.speed_up and seg.get('fast_from') is seg['audio']]
+        if fast:
+            report += f"Speeded up a little to fit: {len(fast)}\n"
+        if self._speed_problem:
+            report += f"Some lines couldn't be speeded up: {self._speed_problem}\n"
         report += "\n"
         
         report += "Recorded Lines:\n"
@@ -691,9 +734,12 @@ class StudioRecorder:
                 report += "    Stopped before this line was recognised. Its recording is kept: please listen to it.\n"
             if segment['left_out'] >= 1:
                 report += f"    {segment['left_out']:.1f} seconds of hesitation, pauses or earlier attempts left out.\n"
-            over = len(segment['audio']) - (line.time_out_ms - line.time_in_ms)
-            if over > 0:
-                report += f"    {over / 1000:.1f} seconds too long for its gap. The line was kept whole.\n"
+            if troubles[segment['line_index']]:
+                report += f"    {line_fit.sentence(troubles[segment['line_index']])}. The line was kept whole.\n"
+            elif segment in fast:
+                percent = (line_fit.speed(line_fit.seconds(segment['audio']), self.script_lines,
+                                          segment['line_index']) - 1) * 100
+                report += f"    Speeded up by {max(1, round(percent))} percent to fit.\n"
             
         return report
 
