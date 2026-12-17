@@ -33,6 +33,8 @@ beyond what the dialog returns through ``ShowModal()``.
 
 import wx
 
+import prefs
+
 # Accessibility helpers. Same conventions as effects_dialogs.py so
 # every dialog in the project announces the same way to NVDA.
 from dialogs._a11y import name_dialog, name_group, name_widget
@@ -438,10 +440,13 @@ class StudioRecordingDialog(wx.Dialog):
         if hasattr(self.GetParent(), 'on_stop'):
             self.GetParent().on_stop(None)
             
-    def show_line(self, line, redo=False, missing=0):
+    def show_line(self, line, redo=False, missing=0, note=""):
         """The line to read now, on the screen and the Braille display."""
         import reading_line
-        text = reading_line.line_text(line.line_number, line.description, redo) if line else reading_line.end_text(missing)
+        if line:
+            text = reading_line.line_text(line.line_number, line.description, redo, note)
+        else:
+            text = f"{note}. {reading_line.end_text(missing)}" if note else reading_line.end_text(missing)
         if not redo and self.line_to_read.GetValue() == f"Redo {text}":
             return  # Still the same attempt: don't send the reader back to the start
         reading_line.show(self.line_to_read, text, again=redo)
@@ -488,11 +493,7 @@ class StudioRecordingDialog(wx.Dialog):
         start_label = wx.StaticText(self, label="Start at line:")
         name_widget(start_label, "Start at line label")
         start_box.Add(start_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 5)
-        done = self.work.finished() if self.work else set()
-        self.start_at = wx.Choice(self, choices=[
-            f"{getattr(line, 'line_number', i + 1)}{', recorded' if i in done else ''}: "
-            f"{' '.join(str(getattr(line, 'description', line)).split())[:80]}"
-            for i, line in enumerate(self.script_lines)])
+        self.start_at = wx.Choice(self)
         self.start_at.SetName("Start at line")
         self.start_at.Bind(wx.EVT_CHOICE, self.on_start_at)
         start_box.Add(self.start_at, 1, wx.ALL, 5)
@@ -501,6 +502,12 @@ class StudioRecordingDialog(wx.Dialog):
         self.skip_recorded.SetName("After each line, skip lines that are already recorded")
         self.skip_recorded.SetValue(True)
         vbox.Add(self.skip_recorded, 0, wx.LEFT | wx.BOTTOM, 10)
+        self.speed_up = wx.CheckBox(self, label="Speed up lines that are slightly too long, by up to 10 percent")
+        self.speed_up.SetName("Speed up lines that are slightly too long, by up to 10 percent")
+        self.speed_up.SetValue(bool(prefs.load_prefs().get("studio_speed_up")))
+        self.speed_up.Bind(wx.EVT_CHECKBOX, self.on_speed_up)
+        vbox.Add(self.speed_up, 0, wx.LEFT | wx.BOTTOM, 10)
+        self._list_lines()
         if self.script_lines:
             self.start_at.SetSelection(self.work.first_to_record() if self.work else 0)
             self.on_start_at(None)
@@ -615,6 +622,28 @@ class StudioRecordingDialog(wx.Dialog):
         
         self.SetSizer(vbox)
         
+    def _list_lines(self):
+        """Fill "Start at line", with what's recorded and what doesn't fit"""
+        import line_fit
+        done = self.work.finished() if self.work else set()
+        items = []
+        for i, line in enumerate(self.script_lines):
+            state = ""
+            if i in done:
+                trouble = self.work.trouble(i, self.speed_up.GetValue())
+                state = ", recorded" + (f", {line_fit.sentence(trouble)}" if trouble else "")
+            items.append(f"{getattr(line, 'line_number', i + 1)}{state}: "
+                         f"{' '.join(str(getattr(line, 'description', line)).split())[:80]}")
+        chosen = self.start_at.GetSelection()
+        self.start_at.Set(items)
+        if chosen >= 0:
+            self.start_at.SetSelection(chosen)
+
+    def on_speed_up(self, event):
+        """Remembered for next time"""
+        prefs.save_prefs({**prefs.load_prefs(), "studio_speed_up": self.speed_up.GetValue()})
+        self._list_lines()
+
     def on_start_at(self, event):
         """Show the line that recording will start with"""
         line = self.script_lines[self.start_at.GetSelection()]
@@ -638,7 +667,8 @@ class StudioRecordingDialog(wx.Dialog):
                 keep_in=self.work.folder,
                 work=self.work,
                 start_at=start_at,
-                skip_recorded=self.skip_recorded.GetValue()
+                skip_recorded=self.skip_recorded.GetValue(),
+                speed_up=self.speed_up.GetValue()
             )
             
             with wx.BusyCursor():   # the earlier lines are read in first
@@ -656,6 +686,7 @@ class StudioRecordingDialog(wx.Dialog):
                 self.redo_word.Enable(False)
                 self.start_at.Enable(False)
                 self.skip_recorded.Enable(False)
+                self.speed_up.Enable(False)
                 
                 self.progress_text.SetLabel("Recording in progress...")
                 # v1.3.6: re-call SetName so NVDA re-announces progress state
@@ -698,6 +729,7 @@ class StudioRecordingDialog(wx.Dialog):
             self.redo_word.Enable(True)
             self.start_at.Enable(True)
             self.skip_recorded.Enable(True)
+            self.speed_up.Enable(True)
             
             self.progress_text.SetLabel("Recording completed!")
             # v1.3.6: re-call SetName so NVDA re-announces completion state
@@ -775,7 +807,7 @@ class StudioRecordingDialog(wx.Dialog):
             self.transcription_text.SetValue(current_text + "\n" + transcription)
 
         # Update current line
-        self.show_line(current_line, redo=transcription == "REDO", missing=missing)
+        self.show_line(current_line, redo=transcription == "REDO", missing=missing, note=progress.get('note', ''))
         
         # Update voice actor monitor if active
         if self.voice_actor_monitor and self.voice_actor_monitor.IsShown():
@@ -801,7 +833,8 @@ class StudioRecordingDialog(wx.Dialog):
             if current_line:
                 import reading_line
                 reading_line.show(self.actor_current_line, reading_line.line_text(
-                    current_line.line_number, current_line.description, transcription == "REDO"))
+                    current_line.line_number, current_line.description, transcription == "REDO",
+                    progress.get('note', '')))
                 
             else:
                 self.actor_current_line.SetValue(progress_label)

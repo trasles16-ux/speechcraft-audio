@@ -14,6 +14,8 @@ All notable changes to SpeechCraft Audio are documented here. The format follows
 
 - **Studio Recording carries on where you stopped.** Every finished line is saved as you go, so closing SpeechCraft, pressing Cancel or a crash doesn't lose it. Open the same script again and Studio Recording offers to carry on at the first line that isn't recorded yet, or to start again in a new folder. It still works when lines were added to the script; a line whose words changed is recorded again.
 - **Start at any line**, also to record one again later. The old recording stays until the new one is finished. After each line it skips lines that are already recorded, which can be switched off.
+- **A line that's too long for its gap is mentioned straight away**, in front of the next line on the screen and Braille display: "5 is 1.2 s too long", or "5 runs 0.8 s into the next" when it talks over the next line. Redo then brings it back, if the next line hasn't been started. "Start at line" and the session report name these lines too.
+- **Speed up lines that are slightly too long**, a checkbox that's off at first. A line that fits when it's up to 10 percent faster is speeded up in the film, at the same pitch. The recording itself isn't changed, so it can be switched off again.
 - Studio Recording asks first when it would replace other tracks in the editor, or changes you made to the last recording.
 
 ### Removed

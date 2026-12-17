@@ -59,6 +59,7 @@ hiddenimports = [
     'audio_recorder',
     'studio_recorder',
     'studio_work',
+    'line_fit',
     'reading_line',
     'take_tidy',
     'accessibility_scan',

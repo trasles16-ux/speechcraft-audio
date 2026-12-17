@@ -439,7 +439,8 @@ class NetworkMonitorClient(wx.Frame):
             # Every update carries the line: only a new line, or the start of
             # a redo, sends the reader back to its beginning.
             if redo or shown != reading_line.line_text(number, text, redo=True):
-                reading_line.show(self.current_line_text, reading_line.line_text(number, text, redo), again=redo)
+                reading_line.show(self.current_line_text, reading_line.line_text(
+                    number, text, redo, data.get('progress', {}).get('note', '')), again=redo)
 
 
 def ask_for_code(parent, problem=""):

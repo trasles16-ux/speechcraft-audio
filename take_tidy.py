@@ -106,6 +106,23 @@ def tidy(samples, rate, script, listen, words=None):
     return _join(samples, parts, rate)
 
 
+def line_length(samples, rate, script, words):
+    """About how many seconds ``tidy`` will leave, without listening again."""
+    parts = sounds(samples, rate)
+    heard = [(w, start, end) for word, start, end in words or [] for w in plain(word).split()]
+    if not parts:
+        return 0.0
+    if heard:
+        first, end = last_attempt([w for w, _, _ in heard], plain(script).split())
+        begin, over = heard[first][1], heard[end - 1][2] + 0.3
+        parts = [p for p in parts if p[1] > (begin + 0.1) * rate and p[0] < over * rate] or parts
+        # One sound can hold the end of a failed attempt too.
+        parts[0] = [max(parts[0][0], int((begin - 0.1) * rate)), parts[0][1]]
+    saved = sum(pause / rate - SHORT_PAUSE for (_, end), (begin, _) in zip(parts, parts[1:])
+                if (pause := begin - end) > LONG_PAUSE * rate)
+    return min(BEFORE, parts[0][0] / rate) + (parts[-1][1] - parts[0][0]) / rate - saved
+
+
 def _join(samples, parts, rate):
     """The sounds with the pauses between them, the long ones shortened."""
     start = max(0, parts[0][0] - int(BEFORE * rate))

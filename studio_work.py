@@ -20,6 +20,8 @@ import time
 
 from pydub import AudioSegment
 
+import line_fit
+
 FINISHED = "Finished lines"
 INDEX = "recording.json"
 
@@ -109,6 +111,11 @@ class StudioWork:
         stopping isn't."""
         return {i for i, entry in self.entries.items() if entry.get("checked")}
 
+    def trouble(self, index, speed_up):
+        """How much too long a recorded line is, see line_fit.problem."""
+        length = self.entries.get(index, {}).get("seconds")
+        return line_fit.problem(length, self.script_lines, index, speed_up) if length else None
+
     def first_to_record(self):
         done = self.finished()
         return next((i for i in range(len(self.script_lines)) if i not in done), 0)
@@ -149,7 +156,8 @@ class StudioWork:
                         "time_out_ms": line.time_out_ms, "text": line.description}
                        for line in self.script_lines],
             "lines": [{"line": seg['line_index'], "file": seg['file'], "checked": seg['checked'],
-                       "left_out": round(seg['left_out'], 2)}
+                       "left_out": round(seg['left_out'], 2),
+                       "seconds": round(line_fit.seconds(seg['audio']), 2)}
                       for seg in sorted(segments, key=lambda seg: seg['line_index']) if seg.get('file')],
         }
         path = os.path.join(self.folder, FINISHED, INDEX)
